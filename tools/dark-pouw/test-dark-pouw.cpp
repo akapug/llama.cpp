@@ -1,0 +1,126 @@
+// Cross-check against vectors from the dark-pouw reference crate:
+//   llama-dark-pouw-test M K N <prefix>   reads <prefix>.json and <prefix>.c<t>.bin
+#include "dark-pouw.h"
+#include "ggml.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <sstream>
+#include <string>
+
+using namespace dpw;
+
+struct xs {
+    uint64_t s;
+    uint64_t next() { s ^= s << 13; s ^= s >> 7; s ^= s << 17; return s; }
+};
+
+static std::string slurp(const std::string & fn) {
+    std::ifstream f(fn, std::ios::binary);
+    std::stringstream ss;
+    ss << f.rdbuf();
+    return ss.str();
+}
+
+static uint64_t json_u64(const std::string & js, size_t from, const char * key) {
+    const size_t at = js.find(std::string("\"") + key + "\":", from);
+    return strtoull(js.c_str() + at + strlen(key) + 3, nullptr, 10);
+}
+
+int main(int argc, char ** argv) {
+    if (argc < 5) {
+        fprintf(stderr, "usage: %s M K N prefix\n", argv[0]);
+        return 2;
+    }
+    const int64_t m = atoll(argv[1]), k = atoll(argv[2]), n = atoll(argv[3]);
+    const std::string pre = argv[4];
+    const std::string js = slurp(pre + ".json");
+    const int n_planes = 2;
+
+    xs g{0x9E3779B97F4A7C15ULL};
+    std::vector<int64_t> a_int((size_t) m * k);
+    for (auto & v : a_int) v = (int64_t) (g.next() % (1ULL << 41)) - (1LL << 40);
+    std::vector<int8_t> b_int((size_t) k * n);
+    for (auto & v : b_int) v = (int8_t) ((int) (g.next() % 3) - 1);
+
+    // W rows = output columns of B
+    std::vector<float> wf((size_t) n * k);
+    for (int64_t c = 0; c < n; ++c) for (int64_t r = 0; r < k; ++r) wf[(size_t) c * k + r] = b_int[(size_t) r * n + c];
+    std::vector<uint8_t> blocks((size_t) n * (k / R) * PTQ1_BLOCK_BYTES);
+    ggml_quantize_chunk(GGML_TYPE_PTQ1_0, wf.data(), blocks.data(), 0, n, k, nullptr);
+    tern_weight w;
+    w.n = n; w.k = k; w.blocks = blocks.data();
+
+    int fails = 0;
+    auto check = [&](bool ok, const char * what) { printf("  [%s] %s\n", ok ? "ok" : "FAIL", what); fails += !ok; };
+
+    // decode round trip
+    {
+        int8_t t[R];
+        bool ok = true;
+        for (int64_t c = 0; c < n && ok; ++c) for (int64_t l = 0; l < k / R && ok; ++l) {
+            w.decode_block(c, l, t);
+            for (int e = 0; e < R; ++e) ok &= t[e] == b_int[(size_t) (l * R + e) * n + c];
+        }
+        check(ok, "PTQ1_0 decode == ternary source");
+    }
+
+    job jb;
+    jb.m = m; jb.k = k; jb.n = n; jb.n_planes = n_planes; jb.w = &w;
+    jb.a.resize(n_planes);
+    for (int t = 0; t < n_planes; ++t) {
+        jb.a[t].resize((size_t) m * k);
+        for (size_t q = 0; q < a_int.size(); ++q) jb.a[t][q] = mod_p(a_int[q], PRIMES[t]);
+    }
+    jb.commit();
+    header h;
+    h.sigma.fill(7);
+    h.eta = 42;
+    h.root = jb.tree.root();
+    const std::string root_hex = hex(h.root.data(), 32);
+    printf("root %s\n", root_hex.c_str());
+    check(js.find(root_hex) != std::string::npos, "Merkle root == crate");
+
+    const uint64_t target = UINT64_MAX / 64;
+    size_t at = 0;
+    for (int t = 0; t < n_planes; ++t) {
+        at = js.find("{\"p\":", at + 1);
+        printf("plane %d p=%u\n", t, PRIMES[t]);
+        auto er0 = noise_block(h, t, ER, 0, PRIMES[t]);
+        const size_t eh = js.find("\"er0_head\":\"", at) + 12;
+        check(js.compare(eh, 32, hex(er0.data(), 16)) == 0, "ER block 0 == crate");
+
+        plane_out po = solve_plane_cpu(jb, h, t, target, transcript::product_tile, true, m);
+        const std::string cref = slurp(pre + ".c" + std::to_string(t) + ".bin");
+        check(cref.size() == po.c.size() && memcmp(cref.data(), po.c.data(), cref.size()) == 0, "denoised C == crate C");
+        bool exact = true;
+        for (int64_t r = 0; r < m && exact; ++r) for (int64_t c = 0; c < n && exact; ++c) {
+            int64_t s = 0;
+            for (int64_t q = 0; q < k; ++q) s += (int64_t) jb.a[t][(size_t) r * k + q] * b_int[(size_t) q * n + c];
+            exact &= po.c[(size_t) r * n + c] == mod_p(s, PRIMES[t]);
+        }
+        check(exact, "denoised C == A*B mod p");
+        check(po.st.best == json_u64(js, at, "best"), "best ticket == crate");
+        check(po.st.winners == json_u64(js, at, "winners"), "winner count == crate");
+        printf("  best=%llu at (%u,%u,%u,%u,%u) winners=%llu subtiles=%llu  [prep %.1f mine %.1f denoise %.1f ms]\n",
+               (unsigned long long) po.st.best, po.st.bi, po.st.bl, po.st.bj, po.st.su, po.st.sv,
+               (unsigned long long) po.st.winners, (unsigned long long) po.st.subtiles, po.tm.prep_ms, po.tm.mine_ms, po.tm.denoise_ms);
+
+        plane_out rs = solve_plane_cpu(jb, h, t, target, transcript::running_sum, true, m);
+        check(rs.st.best == json_u64(js, at, "rs_best") && rs.st.winners == json_u64(js, at, "rs_winners"), "RunningSum best/winners == crate");
+
+        mine_stats cz = solve_plane_cheater_cpu(m, k, n, h, t, target, nullptr);
+        check(cz.best == json_u64(js, at, "cheat_best") && cz.winners == json_u64(js, at, "cheat_winners"), "stacked cheater == crate");
+
+        tile_proof pf = prove_tile(jb, h, t, po.st);
+        check(verify_tile(h, m, k, n, n_planes, pf, po.st.best + 1), "winning tile proof verifies");
+        tile_proof bad = pf;
+        bad.a_strip[3] = (uint8_t) ((bad.a_strip[3] + 1) % PRIMES[t]);
+        check(!verify_tile(h, m, k, n, n_planes, bad, po.st.best + 1), "tampered proof rejected");
+        printf("  proof %zu bytes\n", pf.bytes());
+    }
+    printf("%s (%d failures)\n", fails ? "FAILED" : "ALL OK", fails);
+    return fails ? 1 : 0;
+}

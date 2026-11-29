@@ -10,6 +10,8 @@ find_package(Threads REQUIRED)
 
 llama_add_compile_flags()
 
+option(LLAMA_DARK_POUW "llama: build the Dark-PoUW miner and tools" OFF)
+
 # tools
 
 if (EMSCRIPTEN)
@@ -47,4 +49,7 @@ else()
         add_subdirectory(tuning)
     endif()
     add_subdirectory(results)
+    if (LLAMA_DARK_POUW)
+        add_subdirectory(dark-pouw)
+    endif()
 endif()

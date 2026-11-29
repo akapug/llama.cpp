@@ -1690,6 +1690,18 @@ extern "C" {
     LLAMA_API void llama_log_get(ggml_log_callback * log_callback, void ** user_data);
     LLAMA_API void llama_log_set(ggml_log_callback   log_callback, void *  user_data);
 
+    // Experimental: compute PTQ1_0 weight matmuls with a CPU callback instead of ggml_mul_mat.
+    // want(w) is asked when a graph is built; compute() then fills dst (f32, [w->ne[1], x->ne[1], ...]) = w^T x.
+    // llama_backend_init() installs a hook from the shared library named by LLAMA_MUL_MAT_HOOK_LIB, which must export
+    // `const struct llama_mul_mat_hook_i * llama_mul_mat_hook_register(void)`.
+    struct llama_mul_mat_hook_i {
+        bool (*want)(const struct ggml_tensor * w, void * user_data);
+        void (*compute)(struct ggml_tensor * dst, const struct ggml_tensor * w, const struct ggml_tensor * x, void * user_data);
+        void * user_data;
+    };
+    // the hook is copied; NULL restores ggml_mul_mat for graphs built afterwards
+    LLAMA_API void llama_set_mul_mat_hook(const struct llama_mul_mat_hook_i * hook);
+
     //
     // Performance utils
     //

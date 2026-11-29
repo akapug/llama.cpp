@@ -1712,13 +1712,34 @@ ggml_tensor * llm_graph_context::build_hadamard_input(
     return x;
 }
 
+static llama_mul_mat_hook_i g_mul_mat_hook = {};
+
+void llama_set_mul_mat_hook(const llama_mul_mat_hook_i * hook) {
+    g_mul_mat_hook = hook ? *hook : llama_mul_mat_hook_i{};
+}
+
+static void llama_mul_mat_hook_op(ggml_tensor * dst, int ith, int nth, void * user_data) {
+    GGML_UNUSED(nth);
+    if (ith == 0) {
+        g_mul_mat_hook.compute(dst, dst->src[0], dst->src[1], user_data);
+    }
+}
+
 ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * w,
           ggml_tensor * cur,
           ggml_tensor * w_s) const {
     // a Hadamard-folded weight reads the transformed input; a LoRA delta lives in the primal basis and reads `cur`
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
-    ggml_tensor * res = ggml_mul_mat(ctx0, w, cur_mm);
+    ggml_tensor * res = nullptr;
+    if (g_mul_mat_hook.compute && w->type == GGML_TYPE_PTQ1_0 && cur_mm->type == GGML_TYPE_F32 &&
+        (!g_mul_mat_hook.want || g_mul_mat_hook.want(w, g_mul_mat_hook.user_data))) {
+        ggml_tensor * x = ggml_is_contiguous(cur_mm) ? cur_mm : ggml_cont(ctx0, cur_mm);
+        ggml_tensor * args[2] = { w, x };
+        res = ggml_custom_4d(ctx0, GGML_TYPE_F32, w->ne[1], x->ne[1], x->ne[2], x->ne[3], args, 2, llama_mul_mat_hook_op, 1, g_mul_mat_hook.user_data);
+    } else {
+        res = ggml_mul_mat(ctx0, w, cur_mm);
+    }
 
     if (prec_policy) {
         prec_policy->apply(res);

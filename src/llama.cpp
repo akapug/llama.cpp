@@ -27,6 +27,10 @@
 #include <stdexcept>
 #include <vector>
 
+#ifndef _WIN32
+#include <dlfcn.h>
+#endif
+
 #if defined(_MSC_VER)
 #pragma warning(disable: 4244 4267) // possible loss of data
 #endif
@@ -131,6 +135,23 @@ void llama_backend_init(void) {
 
     if (!ggml_backend_reg_count()) {
         ggml_backend_load_all();
+    }
+
+    if (const char * lib = getenv("LLAMA_MUL_MAT_HOOK_LIB")) {
+#ifndef _WIN32
+        void * h = dlopen(lib, RTLD_NOW | RTLD_LOCAL);
+        using reg_fn = const llama_mul_mat_hook_i * (*)(void);
+        reg_fn reg = h ? (reg_fn) dlsym(h, "llama_mul_mat_hook_register") : nullptr;
+        const llama_mul_mat_hook_i * hook = reg ? reg() : nullptr;
+        if (hook) {
+            llama_set_mul_mat_hook(hook);
+            LLAMA_LOG_INFO("%s: PTQ1_0 matmuls routed through %s\n", __func__, lib);
+        } else {
+            LLAMA_LOG_ERROR("%s: cannot load mul_mat hook from %s: %s\n", __func__, lib, h ? "no hook" : dlerror());
+        }
+#else
+        LLAMA_LOG_ERROR("%s: LLAMA_MUL_MAT_HOOK_LIB is not supported on Windows\n", __func__);
+#endif
     }
 }
 

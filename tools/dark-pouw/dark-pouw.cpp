@@ -1,0 +1,1550 @@
+#include "dark-pouw.h"
+
+#include "ggml.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstring>
+#include <mutex>
+#include <thread>
+
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#elif defined(__AVX2__)
+#include <immintrin.h>
+#endif
+
+namespace dpw {
+
+// ---------------------------------------------------------------- Keccak / TurboSHAKE256
+
+static const uint64_t RC12[12] = {
+    0x000000008000808BULL, 0x800000000000008BULL, 0x8000000000008089ULL, 0x8000000000008003ULL,
+    0x8000000000008002ULL, 0x8000000000000080ULL, 0x000000000000800AULL, 0x800000008000000AULL,
+    0x8000000080008081ULL, 0x8000000000008080ULL, 0x0000000080000001ULL, 0x8000000080008008ULL,
+};
+static const int RHO[24] = {1, 3, 6, 10, 15, 21, 28, 36, 45, 55, 2, 14, 27, 41, 56, 8, 25, 43, 62, 18, 39, 61, 20, 44};
+static const int PI[24]  = {10, 7, 11, 17, 18, 3, 5, 16, 8, 21, 24, 4, 15, 23, 19, 13, 12, 2, 20, 14, 22, 9, 6, 1};
+
+static inline uint64_t rotl(uint64_t x, int s) { return (x << s) | (x >> ((64 - s) & 63)); }
+
+void keccak_p12(uint64_t st[25]) {
+    for (int rnd = 0; rnd < 12; ++rnd) {
+        uint64_t c[5];
+        for (int x = 0; x < 5; ++x) {
+            c[x] = st[x] ^ st[x + 5] ^ st[x + 10] ^ st[x + 15] ^ st[x + 20];
+        }
+        for (int x = 0; x < 5; ++x) {
+            const uint64_t d = c[(x + 4) % 5] ^ rotl(c[(x + 1) % 5], 1);
+            for (int y = 0; y < 25; y += 5) {
+                st[x + y] ^= d;
+            }
+        }
+        uint64_t cur = st[1];
+        for (int t = 0; t < 24; ++t) {
+            const int dst = PI[t];
+            const uint64_t tmp = st[dst];
+            st[dst] = rotl(cur, RHO[t]);
+            cur = tmp;
+        }
+        for (int y = 0; y < 25; y += 5) {
+            const uint64_t r0 = st[y], r1 = st[y + 1], r2 = st[y + 2], r3 = st[y + 3], r4 = st[y + 4];
+            st[y + 0] = r0 ^ (~r1 & r2);
+            st[y + 1] = r1 ^ (~r2 & r3);
+            st[y + 2] = r2 ^ (~r3 & r4);
+            st[y + 3] = r3 ^ (~r4 & r0);
+            st[y + 4] = r4 ^ (~r0 & r1);
+        }
+        st[0] ^= RC12[rnd];
+    }
+}
+
+static inline void xor_rate(uint64_t st[25], const uint8_t * b) {
+    for (int i = 0; i < RATE / 8; ++i) {
+        uint64_t v;
+        memcpy(&v, b + 8 * i, 8);
+        st[i] ^= v;
+    }
+}
+
+void ts::xor_block() { xor_rate(st, buf); }
+
+ts & ts::absorb(const void * data, size_t len) {
+    const uint8_t * p = (const uint8_t *) data;
+    while (len > 0) {
+        const size_t take = std::min<size_t>(RATE - pos, len);
+        memcpy(buf + pos, p, take);
+        pos += (int) take;
+        p += take;
+        len -= take;
+        if (pos == RATE) {
+            xor_block();
+            keccak_p12(st);
+            pos = 0;
+        }
+    }
+    return *this;
+}
+
+void ts::finalize() {
+    memset(buf + pos, 0, RATE - pos);
+    buf[pos] ^= domain;
+    buf[RATE - 1] ^= 0x80;
+    xor_block();
+    keccak_p12(st);
+}
+
+digest ts::digest_out() {
+    finalize();
+    digest out;
+    memcpy(out.data(), st, 32);
+    return out;
+}
+
+field_stream ts::reader() {
+    finalize();
+    field_stream fs;
+    memcpy(fs.st, st, sizeof(st));
+    memcpy(fs.buf, st, RATE);
+    fs.pos = 0;
+    return fs;
+}
+
+uint8_t field_stream::next_byte() {
+    if (pos == RATE) {
+        keccak_p12(st);
+        memcpy(buf, st, RATE);
+        pos = 0;
+    }
+    return buf[pos++];
+}
+
+uint32_t field_stream::next_mod(uint32_t p) {
+    for (;;) {
+        const uint32_t b = next_byte();
+        if (b < p) {
+            return b;
+        }
+    }
+}
+
+uint64_t field_stream::next_u64() {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) {
+        v |= (uint64_t) next_byte() << (8 * i);
+    }
+    return v;
+}
+
+uint64_t field_stream::next_below(uint64_t q) {
+    uint64_t np2 = 1;
+    while (np2 < q) {
+        np2 <<= 1;
+    }
+    const uint64_t mask = np2 - 1;
+    for (;;) {
+        const uint64_t x = next_u64() & mask;
+        if (x < q) {
+            return x;
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Merkle
+
+digest node_hash(const digest & l, const digest & r) {
+    ts h(ds::NODE);
+    h.absorb(l.data(), 32).absorb(r.data(), 32);
+    return h.digest_out();
+}
+
+void merkle::build(std::vector<digest> leaves) {
+    size_t n = 1;
+    while (n < leaves.size()) {
+        n <<= 1;
+    }
+    leaves.resize(n, digest{});
+    levels.clear();
+    levels.push_back(std::move(leaves));
+    while (levels.back().size() > 1) {
+        const auto & prev = levels.back();
+        std::vector<digest> next(prev.size() / 2);
+        parallel_for((int64_t) next.size(), [&](int64_t i) { next[i] = node_hash(prev[2 * i], prev[2 * i + 1]); });
+        levels.push_back(std::move(next));
+    }
+}
+
+std::vector<digest> merkle::path(size_t idx) const {
+    std::vector<digest> out;
+    for (size_t l = 0; l + 1 < levels.size(); ++l) {
+        out.push_back(levels[l][idx ^ 1]);
+        idx >>= 1;
+    }
+    return out;
+}
+
+bool merkle_verify(const digest & root, digest acc, size_t idx, const std::vector<digest> & path) {
+    for (const auto & sib : path) {
+        acc = (idx & 1) == 0 ? node_hash(acc, sib) : node_hash(sib, acc);
+        idx >>= 1;
+    }
+    return idx == 0 && acc == root;
+}
+
+// ---------------------------------------------------------------- header, noise
+
+void header::rate_prefix(uint8_t out[RATE]) const {
+    memset(out, 0, RATE);
+    memcpy(out, sigma.data(), 32);
+    memcpy(out + 32, &eta, 8);
+    memcpy(out + 40, root.data(), 32);
+}
+
+void header::ticket_midstate(uint64_t st[25]) const {
+    uint8_t pre[RATE];
+    rate_prefix(pre);
+    memset(st, 0, 25 * sizeof(uint64_t));
+    xor_rate(st, pre);
+    keccak_p12(st);
+}
+
+bool is_invertible(const uint8_t * m, int r, uint32_t p) {
+    // entries stay in [0, p); x + f * y < p^2 < 2^16 is reduced with a 32-bit Barrett step
+    const uint32_t mu = (uint32_t) ((1ull << 32) / p);
+    auto red = [&](uint32_t x) {
+        uint32_t q = (uint32_t) (((uint64_t) x * mu) >> 32);
+        uint32_t v = x - q * p;
+        return v >= p ? v - p : v;
+    };
+    std::vector<uint16_t> a(m, m + (size_t) r * r);
+    for (int col = 0; col < r; ++col) {
+        int piv = -1;
+        for (int row = col; row < r; ++row) {
+            if (a[(size_t) row * r + col] != 0) {
+                piv = row;
+                break;
+            }
+        }
+        if (piv < 0) {
+            return false;
+        }
+        if (piv != col) {
+            for (int k = col; k < r; ++k) {
+                std::swap(a[(size_t) piv * r + k], a[(size_t) col * r + k]);
+            }
+        }
+        const uint32_t pv = a[(size_t) col * r + col];
+        uint32_t inv = 1;
+        for (uint32_t e = p - 2, b = pv; e; e >>= 1, b = b * b % p) {
+            if (e & 1) {
+                inv = inv * b % p;
+            }
+        }
+        const uint16_t * prow = &a[(size_t) col * r];
+        for (int row = col + 1; row < r; ++row) {
+            uint16_t * rr = &a[(size_t) row * r];
+            const uint32_t e = rr[col];
+            if (e == 0) {
+                continue;
+            }
+            const uint32_t f = (p - e) * inv % p;
+            for (int k = col + 1; k < r; ++k) {
+                rr[k] = (uint16_t) red(rr[k] + f * prow[k]);
+            }
+        }
+    }
+    return true;
+}
+
+std::vector<uint8_t> noise_block(const header & h, int t, kind k, int idx, uint32_t p, int r) {
+    const bool need_unit = k == ER || k == FL;
+    std::vector<uint8_t> blk((size_t) r * r);
+    for (uint32_t attempt = 0;; ++attempt) {
+        ts x(ds::NOISE);
+        x.absorb(h.sigma.data(), 32).absorb_u64(h.eta).absorb(h.root.data(), 32);
+        const uint8_t tk[2] = {(uint8_t) t, (uint8_t) k};
+        x.absorb(tk, 2).absorb_u32((uint32_t) idx).absorb_u32(attempt);
+        field_stream st = x.reader();
+        for (auto & v : blk) {
+            v = (uint8_t) st.next_mod(p);
+        }
+        if (!need_unit || is_invertible(blk.data(), r, p)) {
+            return blk;
+        }
+    }
+}
+
+noise sample_noise(const header & h, int t, int64_t m, int64_t k, int64_t n, uint32_t p) {
+    noise nz;
+    nz.el.resize((size_t) m * R);
+    nz.er.resize((size_t) R * k);
+    nz.fl.resize((size_t) k * R);
+    nz.fr.resize((size_t) R * n);
+    const int64_t mb = m / R, kb = k / R, nb = n / R;
+    parallel_for(mb + 2 * kb + nb, [&](int64_t q) {
+        if (q < mb) {
+            auto b = noise_block(h, t, EL, (int) q, p);
+            memcpy(&nz.el[(size_t) q * R * R], b.data(), b.size());
+        } else if (q < mb + kb) {
+            const int64_t l = q - mb;
+            auto b = noise_block(h, t, ER, (int) l, p);
+            for (int row = 0; row < R; ++row) {
+                memcpy(&nz.er[(size_t) row * k + l * R], &b[(size_t) row * R], R);
+            }
+        } else if (q < mb + 2 * kb) {
+            const int64_t l = q - mb - kb;
+            auto b = noise_block(h, t, FL, (int) l, p);
+            memcpy(&nz.fl[(size_t) l * R * R], b.data(), b.size());
+        } else {
+            const int64_t j = q - mb - 2 * kb;
+            auto b = noise_block(h, t, FR, (int) j, p);
+            for (int row = 0; row < R; ++row) {
+                memcpy(&nz.fr[(size_t) row * n + j * R], &b[(size_t) row * R], R);
+            }
+        }
+    });
+    return nz;
+}
+
+// ---------------------------------------------------------------- PTQ1_0 weights
+
+namespace {
+struct trit_lut {
+    int8_t t[256][5];
+    trit_lut() {
+        static const uint8_t pow3[5] = {1, 3, 9, 27, 81};
+        for (int b = 0; b < 256; ++b) {
+            for (int n = 0; n < 5; ++n) {
+                const uint8_t q = (uint8_t) (b * pow3[n]);
+                t[b][n] = (int8_t) ((((uint16_t) q * 3) >> 8) - 1);
+            }
+        }
+    }
+};
+const trit_lut g_trits;
+}
+
+// element order follows dequantize_row_ptq1_0: 16 bytes x 5 trits, 8 bytes x 5 trits, 2 bytes x 4 trits
+void ptq1_0_decode_trits(const uint8_t * blk, int8_t out[R]) {
+    for (int n = 0; n < 5; ++n) {
+        for (int m = 0; m < 16; ++m) {
+            out[n * 16 + m] = g_trits.t[blk[m]][n];
+        }
+    }
+    for (int n = 0; n < 5; ++n) {
+        for (int m = 0; m < 8; ++m) {
+            out[80 + n * 8 + m] = g_trits.t[blk[16 + m]][n];
+        }
+    }
+    for (int n = 0; n < 4; ++n) {
+        out[120 + n * 2 + 0] = g_trits.t[blk[24]][n];
+        out[120 + n * 2 + 1] = g_trits.t[blk[25]][n];
+    }
+}
+
+float ptq1_0_scale(const uint8_t * blk) {
+    ggml_fp16_t d;
+    memcpy(&d, blk + 26, 2);
+    return ggml_fp16_to_fp32(d);
+}
+
+void tern_weight::decode_block(int64_t row, int64_t blk, int8_t out[R]) const {
+    ptq1_0_decode_trits(blocks + (size_t) (row * (k / R) + blk) * PTQ1_BLOCK_BYTES, out);
+    const int8_t s = qs(row, blk);
+    if (s != 1) {
+        for (int e = 0; e < R; ++e) {
+            out[e] = (int8_t) (out[e] * s);
+        }
+    }
+}
+
+void tern_weight_set_scales(tern_weight & w, int L) {
+    const int64_t nb = w.k / R;
+    w.q.assign((size_t) w.n * nb, 0);
+    w.row_scale.assign((size_t) w.n, 0.0f);
+    parallel_for(w.n, [&](int64_t row) {
+        float dmax = 0.0f;
+        for (int64_t b = 0; b < nb; ++b) {
+            dmax = std::max(dmax, std::fabs(ptq1_0_scale(w.blocks + (size_t) (row * nb + b) * PTQ1_BLOCK_BYTES)));
+        }
+        if (dmax == 0.0f) {
+            dmax = 1.0f;
+        }
+        for (int64_t b = 0; b < nb; ++b) {
+            const float d = ptq1_0_scale(w.blocks + (size_t) (row * nb + b) * PTQ1_BLOCK_BYTES);
+            w.q[row * nb + b] = (int8_t) std::lround(std::clamp(d / dmax * L, -(float) L, (float) L));
+        }
+        w.row_scale[row] = dmax / L;
+    });
+}
+
+cipher_params choose_params(int64_t k, int L, int x_max, int e_max) {
+    const double noise = (double) e_max * k * L;
+    uint64_t delta = 1;
+    while ((double) delta <= 2.0 * noise) {
+        delta <<= 1;
+    }
+    const double need = 2.0 * ((double) delta * k * x_max * L + noise);
+    uint64_t q = 1;
+    for (int n = 1; n <= 9; ++n) {
+        q *= PRIMES[n - 1];
+        if ((double) q > need) {
+            return {n, q, delta};
+        }
+    }
+    GGML_ABORT("dark-pouw: no plane count covers K=%lld L=%d", (long long) k, L);
+}
+
+// ---------------------------------------------------------------- tickets, commitment
+
+void mine_stats::merge(const mine_stats & o) {
+    subtiles += o.subtiles;
+    winners += o.winners;
+    if (o.best < best) {
+        best = o.best;
+        bi = o.bi; bl = o.bl; bj = o.bj; su = o.su; sv = o.sv;
+    }
+}
+
+static inline void pack_tail(int t, int i, int l, int j, int su, int sv, const uint8_t sub[256], uint8_t out[TAIL_LEN]) {
+    const uint16_t v[4] = {(uint16_t) t, (uint16_t) i, (uint16_t) l, (uint16_t) j};
+    memcpy(out, v, 8);
+    out[8] = (uint8_t) su;
+    out[9] = (uint8_t) sv;
+    memcpy(out + 10, sub, 256);
+}
+
+// TurboSHAKE256(TICKET; prefix || tail) from the prefix midstate: 2 permutations
+static inline uint64_t ticket_from_mid(const uint64_t mid[25], const uint8_t tail[TAIL_LEN]) {
+    uint64_t st[25];
+    memcpy(st, mid, sizeof(st));
+    xor_rate(st, tail);
+    keccak_p12(st);
+    uint8_t last[RATE] = {};
+    memcpy(last, tail + RATE, TAIL_LEN - RATE);
+    last[TAIL_LEN - RATE] ^= ds::TICKET;
+    last[RATE - 1] ^= 0x80;
+    xor_rate(st, last);
+    keccak_p12(st);
+    return st[0];
+}
+
+uint64_t single_ticket(const header & h, int t, int i, int l, int j, int su, int sv, const uint8_t sub[256]) {
+    uint64_t mid[25];
+    h.ticket_midstate(mid);
+    uint8_t tail[TAIL_LEN];
+    pack_tail(t, i, l, j, su, sv, sub, tail);
+    return ticket_from_mid(mid, tail);
+}
+
+digest strip_leaf_hash(uint8_t which, int t, int b0, int b1, int sub, const uint8_t * data, size_t len) {
+    ts h(ds::LEAF);
+    const uint8_t pre[3] = {which, (uint8_t) t, (uint8_t) sub};
+    h.absorb(pre, 3).absorb_u32((uint32_t) b0).absorb_u32((uint32_t) b1).absorb(data, len);
+    return h.digest_out();
+}
+
+void extract_a_strip(const uint8_t * plane, int64_t cols, int bi, int bl, int su, uint8_t * out) {
+    const int64_t r0 = (int64_t) bi * R + su * SUB;
+    for (int row = 0; row < SUB; ++row) {
+        memcpy(out + row * R, plane + (r0 + row) * cols + (int64_t) bl * R, R);
+    }
+}
+
+void extract_w_strip(const tern_weight & w, uint32_t p, int bl, int bj, int sv, uint8_t * out) {
+    int8_t vals[R];
+    for (int v = 0; v < SUB; ++v) {
+        w.decode_block((int64_t) bj * R + sv * SUB + v, bl, vals);
+        for (int kk = 0; kk < R; ++kk) {
+            out[kk * SUB + v] = mod_p(vals[kk], p);
+        }
+    }
+}
+
+std::vector<digest> act_leaves(const std::vector<std::vector<uint8_t>> & a, int64_t m, int64_t k) {
+    const int64_t subs = R / SUB, kt = k / R;
+    const int64_t per = (m / SUB) * kt;
+    std::vector<digest> out(a.size() * per);
+    parallel_for((int64_t) out.size(), [&](int64_t q) {
+        const int64_t t = q / per, idx = q % per;
+        const int64_t tile = idx / subs, su = idx % subs;
+        const int64_t bi = tile / kt, bl = tile % kt;
+        uint8_t strip[SUB * R];
+        extract_a_strip(a[t].data(), k, (int) bi, (int) bl, (int) su, strip);
+        out[q] = strip_leaf_hash('A', (int) t, (int) bi, (int) bl, (int) su, strip, sizeof(strip));
+    });
+    return out;
+}
+
+std::vector<digest> weight_leaves(const tern_weight & w, int n_planes, int) {
+    const int64_t subs = R / SUB, nt = w.n / R;
+    const int64_t per = (w.k / R) * (w.n / SUB);
+    std::vector<digest> out(n_planes * per);
+    // one task per (bl, weight sub-strip): decode once, hash every plane
+    parallel_for(per, [&](int64_t idx) {
+        const int64_t tile = idx / subs, sv = idx % subs;
+        const int64_t bl = tile / nt, bj = tile % nt;
+        int8_t vals[SUB][R];
+        for (int v = 0; v < SUB; ++v) {
+            w.decode_block(bj * R + sv * SUB + v, bl, vals[v]);
+        }
+        uint8_t strip[R * SUB];
+        for (int t = 0; t < n_planes; ++t) {
+            const uint32_t p = PRIMES[t];
+            for (int kk = 0; kk < R; ++kk) {
+                for (int v = 0; v < SUB; ++v) {
+                    strip[kk * SUB + v] = mod_p(vals[v][kk], p);
+                }
+            }
+            out[t * per + idx] = strip_leaf_hash('B', t, (int) bl, (int) bj, (int) sv, strip, sizeof(strip));
+        }
+    });
+    return out;
+}
+
+size_t job::leaf_idx_a(int t, int bi, int bl, int su) const {
+    const int64_t subs = R / SUB;
+    return (size_t) (t * (m / SUB) * (k / R) + ((int64_t) bi * (k / R) + bl) * subs + su);
+}
+
+size_t job::leaf_idx_b(int t, int bl, int bj, int sv) const {
+    const int64_t subs = R / SUB;
+    return (size_t) (n_planes * (m / SUB) * (k / R) + t * (k / R) * (n / SUB) + ((int64_t) bl * (n / R) + bj) * subs + sv);
+}
+
+void job::commit(const std::vector<digest> * w_leaves) {
+    GGML_ASSERT(m % R == 0 && k % R == 0 && n % R == 0);
+    std::vector<digest> leaves = act_leaves(a, m, k);
+    if (w_leaves && !w_leaves->empty()) {
+        leaves.insert(leaves.end(), w_leaves->begin(), w_leaves->end());
+    } else {
+        auto wl = weight_leaves(*w, n_planes);
+        leaves.insert(leaves.end(), wl.begin(), wl.end());
+    }
+    tree.build(std::move(leaves));
+}
+
+// ---------------------------------------------------------------- int8 products
+
+uint8_t mod_p(int64_t v, uint32_t p) {
+    int64_t r = v % (int64_t) p;
+    return (uint8_t) (r < 0 ? r + p : r);
+}
+
+void center_bytes(const uint8_t * in, int8_t * out, size_t n, uint32_t p) {
+    const uint32_t half = p / 2;
+    for (size_t i = 0; i < n; ++i) {
+        out[i] = (int8_t) (in[i] > half ? (int) in[i] - (int) p : (int) in[i]);
+    }
+}
+
+// 4x4 output block, depth multiple of 16
+static inline void dot4x4(const int8_t * X, int64_t ldx, const int8_t * Yt, int64_t ldy, int64_t depth, int32_t out[4][4]) {
+#if defined(__ARM_FEATURE_DOTPROD)
+    int32x4_t acc[4][4];
+    for (int a = 0; a < 4; ++a) {
+        for (int b = 0; b < 4; ++b) {
+            acc[a][b] = vdupq_n_s32(0);
+        }
+    }
+    for (int64_t kk = 0; kk < depth; kk += 16) {
+        const int8x16_t x0 = vld1q_s8(X + 0 * ldx + kk), x1 = vld1q_s8(X + 1 * ldx + kk);
+        const int8x16_t x2 = vld1q_s8(X + 2 * ldx + kk), x3 = vld1q_s8(X + 3 * ldx + kk);
+        const int8x16_t y0 = vld1q_s8(Yt + 0 * ldy + kk), y1 = vld1q_s8(Yt + 1 * ldy + kk);
+        const int8x16_t y2 = vld1q_s8(Yt + 2 * ldy + kk), y3 = vld1q_s8(Yt + 3 * ldy + kk);
+        acc[0][0] = vdotq_s32(acc[0][0], x0, y0); acc[0][1] = vdotq_s32(acc[0][1], x0, y1);
+        acc[0][2] = vdotq_s32(acc[0][2], x0, y2); acc[0][3] = vdotq_s32(acc[0][3], x0, y3);
+        acc[1][0] = vdotq_s32(acc[1][0], x1, y0); acc[1][1] = vdotq_s32(acc[1][1], x1, y1);
+        acc[1][2] = vdotq_s32(acc[1][2], x1, y2); acc[1][3] = vdotq_s32(acc[1][3], x1, y3);
+        acc[2][0] = vdotq_s32(acc[2][0], x2, y0); acc[2][1] = vdotq_s32(acc[2][1], x2, y1);
+        acc[2][2] = vdotq_s32(acc[2][2], x2, y2); acc[2][3] = vdotq_s32(acc[2][3], x2, y3);
+        acc[3][0] = vdotq_s32(acc[3][0], x3, y0); acc[3][1] = vdotq_s32(acc[3][1], x3, y1);
+        acc[3][2] = vdotq_s32(acc[3][2], x3, y2); acc[3][3] = vdotq_s32(acc[3][3], x3, y3);
+    }
+    for (int a = 0; a < 4; ++a) {
+        for (int b = 0; b < 4; ++b) {
+            out[a][b] = vaddvq_s32(acc[a][b]);
+        }
+    }
+#elif defined(__AVX2__)
+    __m256i acc[4][4];
+    for (int a = 0; a < 4; ++a) {
+        for (int b = 0; b < 4; ++b) {
+            acc[a][b] = _mm256_setzero_si256();
+        }
+    }
+    for (int64_t kk = 0; kk < depth; kk += 16) {
+        __m256i xs[4], ys[4];
+        for (int a = 0; a < 4; ++a) {
+            xs[a] = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *) (X + a * ldx + kk)));
+            ys[a] = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *) (Yt + a * ldy + kk)));
+        }
+        for (int a = 0; a < 4; ++a) {
+            for (int b = 0; b < 4; ++b) {
+                acc[a][b] = _mm256_add_epi32(acc[a][b], _mm256_madd_epi16(xs[a], ys[b]));
+            }
+        }
+    }
+    for (int a = 0; a < 4; ++a) {
+        for (int b = 0; b < 4; ++b) {
+            const __m128i s = _mm_add_epi32(_mm256_castsi256_si128(acc[a][b]), _mm256_extracti128_si256(acc[a][b], 1));
+            const __m128i s2 = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4e));
+            out[a][b] = _mm_cvtsi128_si32(_mm_add_epi32(s2, _mm_shuffle_epi32(s2, 0xb1)));
+        }
+    }
+#else
+    for (int a = 0; a < 4; ++a) {
+        for (int b = 0; b < 4; ++b) {
+            const int8_t * xa = X + a * ldx;
+            const int8_t * yb = Yt + b * ldy;
+            int32_t s = 0;
+            for (int64_t kk = 0; kk < depth; ++kk) {
+                s += (int32_t) xa[kk] * yb[kk];
+            }
+            out[a][b] = s;
+        }
+    }
+#endif
+}
+
+void gemm_i8_tn(const int8_t * X, int64_t ldx, const int8_t * Yt, int64_t ldy, int64_t rows, int64_t cols, int64_t depth, int32_t * out, int64_t ldo) {
+    GGML_ASSERT(rows % 4 == 0 && cols % 4 == 0 && depth % 16 == 0);
+    int32_t blk[4][4];
+    for (int64_t u = 0; u < rows; u += 4) {
+        for (int64_t v = 0; v < cols; v += 4) {
+            dot4x4(X + u * ldx, ldx, Yt + v * ldy, ldy, depth, blk);
+            for (int a = 0; a < 4; ++a) {
+                memcpy(out + (u + a) * ldo + v, blk[a], 16);
+            }
+        }
+    }
+}
+
+// rows x cols mod-p product, parallel over 64-row bands
+static void gemm_modp(const int8_t * X, int64_t ldx, const int8_t * Yt, int64_t ldy, int64_t rows, int64_t cols, int64_t depth,
+                      uint32_t p, const std::function<void(int64_t row, int64_t col, int32_t v)> & sink) {
+    const int64_t band = 64;
+    const int64_t nbands = (rows + band - 1) / band;
+    const int64_t cband = 128;
+    const int64_t ncb = (cols + cband - 1) / cband;
+    parallel_for(nbands * ncb, [&](int64_t q) {
+        const int64_t b = q / ncb, cb = q % ncb;
+        const int64_t r0 = b * band, r1 = std::min(rows, r0 + band);
+        const int64_t c0 = cb * cband, c1 = std::min(cols, c0 + cband);
+        std::vector<int32_t> tmp((size_t) (r1 - r0) * (c1 - c0));
+        gemm_i8_tn(X + r0 * ldx, ldx, Yt + c0 * ldy, ldy, r1 - r0, c1 - c0, depth, tmp.data(), c1 - c0);
+        for (int64_t r = r0; r < r1; ++r) {
+            for (int64_t c = c0; c < c1; ++c) {
+                sink(r, c, tmp[(size_t) (r - r0) * (c1 - c0) + (c - c0)]);
+            }
+        }
+    });
+    (void) p;
+}
+
+static std::vector<int8_t> transpose_centered(const uint8_t * in, int64_t rows, int64_t cols, uint32_t p) {
+    std::vector<int8_t> out((size_t) rows * cols);
+    const uint32_t half = p / 2;
+    for (int64_t r = 0; r < rows; ++r) {
+        for (int64_t c = 0; c < cols; ++c) {
+            const uint8_t v = in[r * cols + c];
+            out[(size_t) c * rows + r] = (int8_t) (v > half ? (int) v - (int) p : (int) v);
+        }
+    }
+    return out;
+}
+
+static std::vector<int8_t> centered(const std::vector<uint8_t> & in, uint32_t p) {
+    std::vector<int8_t> out(in.size());
+    center_bytes(in.data(), out.data(), in.size(), p);
+    return out;
+}
+
+// ---------------------------------------------------------------- plane solve
+
+plane_prep prepare_plane(const job & jb, const header & h, int t) {
+    const uint32_t p = PRIMES[t];
+    const int64_t m = jb.m, k = jb.k, n = jb.n;
+    plane_prep pp;
+    pp.nz = sample_noise(h, t, m, k, n, p);
+
+    // A' = A + E_L E_R
+    pp.a1.resize((size_t) m * k);
+    {
+        auto el = centered(pp.nz.el, p);
+        auto ert = transpose_centered(pp.nz.er.data(), R, k, p);
+        const auto & a = jb.a[t];
+        gemm_modp(el.data(), R, ert.data(), R, m, k, R, p, [&](int64_t r, int64_t c, int32_t v) {
+            pp.a1[(size_t) r * k + c] = mod_p((int64_t) a[(size_t) r * k + c] + v, p);
+        });
+    }
+    // P_{.,l} = A'_{.,l} F_{L,l}
+    pp.pl.resize((size_t) m * k);
+    {
+        auto a1c = centered(pp.a1, p);
+        const int64_t kt = k / R;
+        std::vector<int8_t> flt((size_t) k * R); // per slab l: R x R transposed
+        for (int64_t l = 0; l < kt; ++l) {
+            auto blk = transpose_centered(&pp.nz.fl[(size_t) l * R * R], R, R, p);
+            memcpy(&flt[(size_t) l * R * R], blk.data(), blk.size());
+        }
+        parallel_for(kt * ((m + 63) / 64), [&](int64_t q) {
+            const int64_t l = q % kt, b = q / kt;
+            const int64_t r0 = b * 64, rows = std::min<int64_t>(64, m - r0);
+            std::vector<int32_t> tmp((size_t) rows * R);
+            gemm_i8_tn(a1c.data() + r0 * k + l * R, k, &flt[(size_t) l * R * R], R, rows, R, R, tmp.data(), R);
+            for (int64_t r = 0; r < rows; ++r) {
+                for (int c = 0; c < R; ++c) {
+                    pp.pl[(size_t) (r0 + r) * k + l * R + c] = mod_p(tmp[(size_t) r * R + c], p);
+                }
+            }
+        });
+    }
+    return pp;
+}
+
+void denoise_plane(const job & jb, int t, const plane_prep & pp, const std::vector<uint8_t> & c_prime, int64_t n_out, std::vector<uint8_t> & c) {
+    const uint32_t p = PRIMES[t];
+    const int64_t k = jb.k, n = jb.n, kt = k / R;
+    const auto & nz = pp.nz;
+
+    auto flt = transpose_centered(nz.fl.data(), k, R, p); // R x K
+    auto erc = centered(nz.er, p);                         // R x K
+
+    // U = [A F_L | E_L] for the active rows
+    const int64_t n_out4 = (n_out + 3) / 4 * 4;
+    std::vector<int8_t> u((size_t) n_out4 * 2 * R, 0);
+    {
+        std::vector<int8_t> ac((size_t) n_out4 * k, 0);
+        center_bytes(jb.a[t].data(), ac.data(), (size_t) n_out * k, p);
+        std::vector<uint8_t> afl((size_t) n_out4 * R);
+        gemm_modp(ac.data(), k, flt.data(), k, n_out4, R, k, p, [&](int64_t r, int64_t cc, int32_t v) { afl[(size_t) r * R + cc] = mod_p(v, p); });
+        for (int64_t r = 0; r < n_out; ++r) {
+            center_bytes(&afl[(size_t) r * R], &u[(size_t) r * 2 * R], R, p);
+            center_bytes(&nz.el[(size_t) r * R], &u[(size_t) r * 2 * R + R], R, p);
+        }
+    }
+    // G = E_R F_L (R x R), E_R B' = E_R B + G F_R (R x N)
+    std::vector<uint8_t> g((size_t) R * R);
+    gemm_modp(erc.data(), k, flt.data(), k, R, R, k, p, [&](int64_t r, int64_t cc, int32_t v) { g[(size_t) r * R + cc] = mod_p(v, p); });
+    auto gc = centered(g, p);
+    auto frt = transpose_centered(nz.fr.data(), R, n, p); // N x R
+    std::vector<uint8_t> erb((size_t) R * n);
+    parallel_for(n / R, [&](int64_t j) {
+        std::vector<int8_t> wrows;
+        const int8_t * wj = nullptr;
+        if (jb.w_i8) {
+            wj = jb.w_i8 + (size_t) j * R * k;
+        } else {
+            wrows.resize((size_t) R * k);
+            for (int v = 0; v < R; ++v) {
+                for (int64_t l = 0; l < kt; ++l) {
+                    jb.w->decode_block(j * R + v, l, &wrows[(size_t) v * k + l * R]);
+                }
+            }
+            wj = wrows.data();
+        }
+        std::vector<int32_t> t1((size_t) R * R), t2((size_t) R * R);
+        gemm_i8_tn(erc.data(), k, wj, k, R, R, k, t1.data(), R);
+        gemm_i8_tn(gc.data(), R, &frt[(size_t) j * R * R], R, R, R, R, t2.data(), R);
+        for (int r = 0; r < R; ++r) {
+            for (int cc = 0; cc < R; ++cc) {
+                erb[(size_t) r * n + j * R + cc] = mod_p((int64_t) t1[r * R + cc] + t2[r * R + cc], p);
+            }
+        }
+    });
+    // V^T = [F_R ; E_R B']^T  (N x 2R)
+    std::vector<int8_t> vt((size_t) n * 2 * R);
+    {
+        auto erbt = transpose_centered(erb.data(), R, n, p);
+        for (int64_t col = 0; col < n; ++col) {
+            memcpy(&vt[(size_t) col * 2 * R], &frt[(size_t) col * R], R);
+            memcpy(&vt[(size_t) col * 2 * R + R], &erbt[(size_t) col * R], R);
+        }
+    }
+    c.assign((size_t) n_out * n, 0);
+    gemm_modp(u.data(), 2 * R, vt.data(), 2 * R, n_out4, n, 2 * R, p, [&](int64_t r, int64_t cc, int32_t v) {
+        if (r < n_out) {
+            c[(size_t) r * n + cc] = mod_p((int64_t) c_prime[(size_t) r * n + cc] - v, p);
+        }
+    });
+}
+
+static inline void hash_tile(const uint64_t mid[25], int t, int i, int l, int j, const uint8_t * tile, uint64_t target, mine_stats & st) {
+    uint8_t tail[TAIL_LEN];
+    uint8_t sub[256];
+    for (int su = 0; su < R / SUB; ++su) {
+        for (int sv = 0; sv < R / SUB; ++sv) {
+            for (int row = 0; row < SUB; ++row) {
+                memcpy(sub + row * SUB, tile + (su * SUB + row) * R + sv * SUB, SUB);
+            }
+            pack_tail(t, i, l, j, su, sv, sub, tail);
+            const uint64_t z = ticket_from_mid(mid, tail);
+            st.subtiles++;
+            st.winners += z < target;
+            if (z < st.best) {
+                st.best = z;
+                st.bi = (uint16_t) i; st.bl = (uint16_t) l; st.bj = (uint16_t) j;
+                st.su = (uint8_t) su; st.sv = (uint8_t) sv;
+            }
+        }
+    }
+}
+
+void mine_plane_cpu(const job & jb, const header & h, int t, const plane_prep & pp, uint64_t target, transcript tm, bool do_hash, int64_t n_out,
+                    std::vector<uint8_t> & c_prime, mine_stats & st_out, std::vector<mine_stats> * per_tile) {
+    const uint32_t p = PRIMES[t];
+    const int64_t m = jb.m, k = jb.k, n = jb.n;
+    const int64_t mt = m / R, kt = k / R, nt = n / R;
+
+    // Acat[u][l] = [A'_c(u, slab l) | P_c(u, slab l)]
+    std::vector<int8_t> acat((size_t) m * kt * 2 * R);
+    parallel_for(m, [&](int64_t u) {
+        for (int64_t l = 0; l < kt; ++l) {
+            int8_t * dst = &acat[((size_t) u * kt + l) * 2 * R];
+            center_bytes(&pp.a1[(size_t) u * k + l * R], dst, R, p);
+            center_bytes(&pp.pl[(size_t) u * k + l * R], dst + R, R, p);
+        }
+    });
+    auto frt = transpose_centered(pp.nz.fr.data(), R, n, p); // N x R
+
+    uint64_t mid[25];
+    h.ticket_midstate(mid);
+
+    c_prime.assign((size_t) std::max<int64_t>(n_out, 1) * n, 0);
+    std::vector<mine_stats> stats((size_t) nt * mt);
+    parallel_for(nt * mt, [&](int64_t q) {
+        const int64_t j = q / mt, i = q % mt;
+        std::vector<int8_t> bcols((size_t) R * 2 * R);
+        std::vector<int32_t> acc((size_t) R * R);
+        std::vector<uint32_t> csum((size_t) R * R, 0);
+        std::vector<uint8_t> tile((size_t) R * R);
+        mine_stats st;
+        for (int v = 0; v < R; ++v) {
+            memcpy(&bcols[(size_t) v * 2 * R + R], &frt[(size_t) (j * R + v) * R], R);
+        }
+        for (int64_t l = 0; l < kt; ++l) {
+            for (int v = 0; v < R; ++v) {
+                if (jb.w_i8) {
+                    memcpy(&bcols[(size_t) v * 2 * R], jb.w_i8 + (size_t) (j * R + v) * k + l * R, R);
+                } else {
+                    jb.w->decode_block(j * R + v, l, &bcols[(size_t) v * 2 * R]);
+                }
+            }
+            gemm_i8_tn(&acat[((size_t) i * R * kt + l) * 2 * R], kt * 2 * R, bcols.data(), 2 * R, R, R, 2 * R, acc.data(), R);
+            if (tm == transcript::product_tile) {
+                for (int e = 0; e < R * R; ++e) {
+                    tile[e] = mod_p(acc[e], p);
+                    csum[e] += tile[e];
+                }
+            } else {
+                for (int e = 0; e < R * R; ++e) {
+                    csum[e] = (csum[e] + mod_p(acc[e], p)) % p;
+                    tile[e] = (uint8_t) csum[e];
+                }
+            }
+            if (do_hash) {
+                hash_tile(mid, t, (int) i, (int) l, (int) j, tile.data(), target, st);
+            }
+        }
+        for (int u = 0; u < R; ++u) {
+            const int64_t row = i * R + u;
+            if (row >= n_out) {
+                break;
+            }
+            for (int v = 0; v < R; ++v) {
+                c_prime[(size_t) row * n + j * R + v] = (uint8_t) (csum[u * R + v] % p);
+            }
+        }
+        stats[(size_t) (i * nt + j)] = st;
+    });
+    st_out = mine_stats();
+    for (const auto & s : stats) {
+        st_out.merge(s);
+    }
+    if (per_tile) {
+        *per_tile = std::move(stats);
+    }
+}
+
+plane_out solve_plane_cpu(const job & jb, const header & h, int t, uint64_t target, transcript tm, bool do_hash, int64_t n_out) {
+    plane_out out;
+    double t0 = now_ms();
+    plane_prep pp = prepare_plane(jb, h, t);
+    out.tm.prep_ms = now_ms() - t0;
+
+    t0 = now_ms();
+    std::vector<uint8_t> c_prime;
+    mine_plane_cpu(jb, h, t, pp, target, tm, do_hash, n_out, c_prime, out.st);
+    out.tm.mine_ms = now_ms() - t0;
+
+    t0 = now_ms();
+    denoise_plane(jb, t, pp, c_prime, n_out, out.c);
+    out.tm.denoise_ms = now_ms() - t0;
+    return out;
+}
+
+void cheater_operands(int64_t m, int64_t k, int64_t n, const header & h, int t, std::vector<uint8_t> & hstack, noise & nz) {
+    const uint32_t p = PRIMES[t];
+    const int64_t mt = m / R, kt = k / R;
+    nz = sample_noise(h, t, m, k, n, p);
+    auto erc = centered(nz.er, p);
+    hstack.assign((size_t) m * k, 0);
+    parallel_for(kt, [&](int64_t l) {
+        std::vector<int8_t> erl((size_t) R * R);
+        for (int r = 0; r < R; ++r) {
+            memcpy(&erl[(size_t) r * R], &erc[(size_t) r * k + l * R], R);
+        }
+        auto flt = transpose_centered(&nz.fl[(size_t) l * R * R], R, R, p);
+        std::vector<int32_t> tmp((size_t) R * R);
+        gemm_i8_tn(erl.data(), R, flt.data(), R, R, R, R, tmp.data(), R);
+        std::vector<uint8_t> g((size_t) R * R);
+        for (int e = 0; e < R * R; ++e) {
+            g[e] = mod_p(tmp[e], p);
+        }
+        auto gt = transpose_centered(g.data(), R, R, p);
+        std::vector<int8_t> eli((size_t) R * R);
+        for (int64_t i = 0; i < mt; ++i) {
+            center_bytes(&nz.el[(size_t) i * R * R], eli.data(), (size_t) R * R, p);
+            gemm_i8_tn(eli.data(), R, gt.data(), R, R, R, R, tmp.data(), R);
+            for (int u = 0; u < R; ++u) {
+                for (int z = 0; z < R; ++z) {
+                    hstack[(size_t) (i * R + u) * k + l * R + z] = mod_p(tmp[u * R + z], p);
+                }
+            }
+        }
+    });
+}
+
+mine_stats mine_cheater_cpu(int64_t m, int64_t k, int64_t n, const header & h, int t, const std::vector<uint8_t> & hstack, const noise & nz, uint64_t target) {
+    const uint32_t p = PRIMES[t];
+    const int64_t mt = m / R, kt = k / R, nt = n / R;
+    auto frt = transpose_centered(nz.fr.data(), R, n, p);
+    uint64_t mid[25];
+    h.ticket_midstate(mid);
+    std::vector<mine_stats> stats((size_t) mt * kt);
+    parallel_for(mt * kt, [&](int64_t il) {
+        const int64_t i = il / kt, l = il % kt;
+        std::vector<int8_t> hil((size_t) R * R);
+        for (int u = 0; u < R; ++u) {
+            center_bytes(&hstack[(size_t) (i * R + u) * k + l * R], &hil[(size_t) u * R], R, p);
+        }
+        std::vector<int32_t> acc((size_t) R * R);
+        std::vector<uint8_t> tile((size_t) R * R);
+        mine_stats st;
+        for (int64_t j = 0; j < nt; ++j) {
+            gemm_i8_tn(hil.data(), R, &frt[(size_t) j * R * R], R, R, R, R, acc.data(), R);
+            for (int e = 0; e < R * R; ++e) {
+                tile[e] = mod_p(acc[e], p);
+            }
+            hash_tile(mid, t, (int) i, (int) l, (int) j, tile.data(), target, st);
+        }
+        stats[il] = st;
+    });
+    mine_stats out;
+    for (const auto & s : stats) {
+        out.merge(s);
+    }
+    return out;
+}
+
+mine_stats solve_plane_cheater_cpu(int64_t m, int64_t k, int64_t n, const header & h, int t, uint64_t target, double * ms) {
+    const double t0 = now_ms();
+    std::vector<uint8_t> hs;
+    noise nz;
+    cheater_operands(m, k, n, h, t, hs, nz);
+    mine_stats out = mine_cheater_cpu(m, k, n, h, t, hs, nz, target);
+    if (ms) {
+        *ms = now_ms() - t0;
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------- tile proof
+
+static std::vector<uint32_t> noise_el_subrows(const header & h, int t, int i, int su, uint32_t p) {
+    ts x(ds::NOISE);
+    x.absorb(h.sigma.data(), 32).absorb_u64(h.eta).absorb(h.root.data(), 32);
+    const uint8_t tk[2] = {(uint8_t) t, (uint8_t) EL};
+    x.absorb(tk, 2).absorb_u32((uint32_t) i).absorb_u32(0);
+    field_stream st = x.reader();
+    for (int q = 0; q < su * SUB * R; ++q) {
+        st.next_mod(p);
+    }
+    std::vector<uint32_t> out(SUB * R);
+    for (auto & v : out) {
+        v = st.next_mod(p);
+    }
+    return out;
+}
+
+static std::vector<uint32_t> noise_fr_subcols(const header & h, int t, int j, int sv, uint32_t p) {
+    ts x(ds::NOISE);
+    x.absorb(h.sigma.data(), 32).absorb_u64(h.eta).absorb(h.root.data(), 32);
+    const uint8_t tk[2] = {(uint8_t) t, (uint8_t) FR};
+    x.absorb(tk, 2).absorb_u32((uint32_t) j).absorb_u32(0);
+    field_stream st = x.reader();
+    std::vector<uint32_t> out(R * SUB);
+    const int c0 = sv * SUB;
+    for (int row = 0; row < R; ++row) {
+        for (int q = 0; q < c0; ++q) {
+            st.next_mod(p);
+        }
+        for (int v = 0; v < SUB; ++v) {
+            out[row * SUB + v] = st.next_mod(p);
+        }
+        for (int q = c0 + SUB; q < R; ++q) {
+            st.next_mod(p);
+        }
+    }
+    return out;
+}
+
+static void noised_subtile(const header & h, int t, int i, int l, int j, int su, int sv, uint32_t p, const uint8_t * a_strip, const uint8_t * b_strip, uint8_t m_sub[256]) {
+    const auto el = noise_el_subrows(h, t, i, su, p);
+    const auto er = noise_block(h, t, ER, l, p);
+    const auto fl = noise_block(h, t, FL, l, p);
+    const auto fr = noise_fr_subcols(h, t, j, sv, p);
+    std::vector<uint64_t> ta(SUB * R), tb(R * SUB);
+    for (int u = 0; u < SUB; ++u) {
+        for (int kk = 0; kk < R; ++kk) {
+            uint64_t acc = a_strip[u * R + kk];
+            for (int z = 0; z < R; ++z) {
+                acc += (uint64_t) el[u * R + z] * er[z * R + kk];
+            }
+            ta[u * R + kk] = acc;
+        }
+    }
+    for (int kk = 0; kk < R; ++kk) {
+        for (int v = 0; v < SUB; ++v) {
+            uint64_t acc = b_strip[kk * SUB + v];
+            for (int z = 0; z < R; ++z) {
+                acc += (uint64_t) fl[kk * R + z] * fr[z * SUB + v];
+            }
+            tb[kk * SUB + v] = acc;
+        }
+    }
+    for (int u = 0; u < SUB; ++u) {
+        for (int v = 0; v < SUB; ++v) {
+            unsigned __int128 s = 0;
+            for (int kk = 0; kk < R; ++kk) {
+                s += (unsigned __int128) ta[u * R + kk] * tb[kk * SUB + v];
+            }
+            m_sub[u * SUB + v] = (uint8_t) (s % p);
+        }
+    }
+}
+
+tile_proof prove_tile(const job & jb, const header & h, int t, const mine_stats & st) {
+    tile_proof pf;
+    pf.t = (uint16_t) t; pf.i = st.bi; pf.l = st.bl; pf.j = st.bj; pf.su = st.su; pf.sv = st.sv;
+    pf.a_strip.resize(SUB * R);
+    pf.b_strip.resize(R * SUB);
+    extract_a_strip(jb.a[t].data(), jb.k, pf.i, pf.l, pf.su, pf.a_strip.data());
+    extract_w_strip(*jb.w, PRIMES[t], pf.l, pf.j, pf.sv, pf.b_strip.data());
+    noised_subtile(h, t, pf.i, pf.l, pf.j, pf.su, pf.sv, PRIMES[t], pf.a_strip.data(), pf.b_strip.data(), pf.m_sub);
+    pf.a_path = jb.tree.path(jb.leaf_idx_a(t, pf.i, pf.l, pf.su));
+    pf.b_path = jb.tree.path(jb.leaf_idx_b(t, pf.l, pf.j, pf.sv));
+    return pf;
+}
+
+bool verify_tile(const header & h, int64_t m, int64_t k, int64_t n, int n_planes, const tile_proof & pf, uint64_t target) {
+    const int subs = R / SUB;
+    if (pf.t >= n_planes || pf.i >= m / R || pf.l >= k / R || pf.j >= n / R || pf.su >= subs || pf.sv >= subs) {
+        return false;
+    }
+    if (pf.a_strip.size() != SUB * R || pf.b_strip.size() != R * SUB) {
+        return false;
+    }
+    const uint32_t p = PRIMES[pf.t];
+    for (int q = 0; q < 256; ++q) {
+        if (pf.m_sub[q] >= p) {
+            return false;
+        }
+    }
+    for (uint8_t b : pf.a_strip) {
+        if (b >= p) {
+            return false;
+        }
+    }
+    for (uint8_t b : pf.b_strip) {
+        if (b >= p) {
+            return false;
+        }
+    }
+    if (single_ticket(h, pf.t, pf.i, pf.l, pf.j, pf.su, pf.sv, pf.m_sub) >= target) {
+        return false;
+    }
+    const size_t strips_a = (size_t) (m / SUB) * (k / R);
+    const size_t strips_b = (size_t) (k / R) * (n / SUB);
+    const size_t idx_a = pf.t * strips_a + ((size_t) pf.i * (k / R) + pf.l) * subs + pf.su;
+    const size_t idx_b = n_planes * strips_a + pf.t * strips_b + ((size_t) pf.l * (n / R) + pf.j) * subs + pf.sv;
+    if (!merkle_verify(h.root, strip_leaf_hash('A', pf.t, pf.i, pf.l, pf.su, pf.a_strip.data(), pf.a_strip.size()), idx_a, pf.a_path) ||
+        !merkle_verify(h.root, strip_leaf_hash('B', pf.t, pf.l, pf.j, pf.sv, pf.b_strip.data(), pf.b_strip.size()), idx_b, pf.b_path)) {
+        return false;
+    }
+    uint8_t m_sub[256];
+    noised_subtile(h, pf.t, pf.i, pf.l, pf.j, pf.su, pf.sv, p, pf.a_strip.data(), pf.b_strip.data(), m_sub);
+    return memcmp(m_sub, pf.m_sub, 256) == 0;
+}
+
+// ---------------------------------------------------------------- Freivalds settlement
+
+static const uint64_t P61 = (1ULL << 61) - (1ULL << 54) + 1;
+static const uint64_t M61 = (1ULL << 61) - 1;
+
+static inline uint64_t mulmod(uint64_t a, uint64_t b, uint64_t q) { return (uint64_t) ((unsigned __int128) a * b % q); }
+static inline uint64_t addmod(uint64_t a, uint64_t b, uint64_t q) { const uint64_t s = a + b; return s >= q ? s - q : s; }
+static inline uint64_t from_i64(int64_t v, uint64_t q) { int64_t r = v % (int64_t) q; return (uint64_t) (r < 0 ? r + (int64_t) q : r); }
+
+bool settle_integer_gemm(const int64_t * a, int64_t m, int64_t k, const tern_weight & w, const int64_t * x, int64_t a_abs_max, const digest & ctx) {
+    const int64_t n = w.n;
+    GGML_ASSERT(w.k == k);
+    int64_t wmax = 1;
+    for (int8_t q : w.q) {
+        wmax = std::max<int64_t>(wmax, std::abs((int) q));
+    }
+    const unsigned __int128 bound = (unsigned __int128) k * a_abs_max * wmax;
+    if (2 * bound >= (unsigned __int128) P61 * M61) {
+        return false;
+    }
+    for (int64_t q = 0; q < m * k; ++q) {
+        if ((uint64_t) std::llabs(a[q]) > (uint64_t) a_abs_max) {
+            return false;
+        }
+    }
+    for (int64_t q = 0; q < m * n; ++q) {
+        if ((unsigned __int128) std::llabs(x[q]) > bound) {
+            return false;
+        }
+    }
+    ts h(ds::FREIVALDS);
+    const char * tag = "dark-pouw/integer-gemm-settlement/v1";
+    h.absorb(tag, strlen(tag)).absorb(ctx.data(), 32);
+    h.absorb_u64((uint64_t) m).absorb_u64((uint64_t) k).absorb_u64((uint64_t) n).absorb_u64((uint64_t) a_abs_max);
+    h.absorb(&bound, 16).absorb_u64(P61).absorb_u64(M61);
+    for (int64_t q = 0; q < m * n; ++q) {
+        const __int128 v = x[q];
+        h.absorb(&v, 16);
+    }
+    field_stream rd = h.reader();
+    const int NPROBE = 3;
+    const uint64_t qs[2] = {P61, M61};
+    std::vector<uint64_t> v[2];
+    for (int qi = 0; qi < 2; ++qi) {
+        v[qi].resize((size_t) n * NPROBE);
+        for (auto & e : v[qi]) {
+            e = rd.next_below(qs[qi]);
+        }
+    }
+    for (int qi = 0; qi < 2; ++qi) {
+        const uint64_t q = qs[qi];
+        // W v (K x NPROBE): partial sums per weight-row band, reduced after
+        const int64_t band = 256;
+        const int64_t nb = (n + band - 1) / band;
+        std::vector<std::vector<uint64_t>> part((size_t) nb, std::vector<uint64_t>((size_t) k * NPROBE, 0));
+        parallel_for(nb, [&](int64_t b) {
+            int8_t vals[R];
+            auto & pw = part[b];
+            for (int64_t row = b * band; row < std::min(n, (b + 1) * band); ++row) {
+                const uint64_t * vr = &v[qi][(size_t) row * NPROBE];
+                for (int64_t l = 0; l < k / R; ++l) {
+                    w.decode_block(row, l, vals);
+                    for (int e = 0; e < R; ++e) {
+                        if (vals[e] == 0) {
+                            continue;
+                        }
+                        const uint64_t wv = from_i64(vals[e], q);
+                        uint64_t * dst = &pw[(size_t) (l * R + e) * NPROBE];
+                        for (int s = 0; s < NPROBE; ++s) {
+                            dst[s] = addmod(dst[s], mulmod(wv, vr[s], q), q);
+                        }
+                    }
+                }
+            }
+        });
+        std::vector<uint64_t> wv((size_t) k * NPROBE, 0);
+        for (const auto & pw : part) {
+            for (size_t e = 0; e < wv.size(); ++e) {
+                wv[e] = addmod(wv[e], pw[e], q);
+            }
+        }
+        std::atomic<bool> ok{true};
+        parallel_for(m, [&](int64_t row) {
+            uint64_t lhs[NPROBE] = {}, rhs[NPROBE] = {};
+            for (int64_t c = 0; c < k; ++c) {
+                const uint64_t av = from_i64(a[row * k + c], q);
+                for (int s = 0; s < NPROBE; ++s) {
+                    lhs[s] = addmod(lhs[s], mulmod(av, wv[(size_t) c * NPROBE + s], q), q);
+                }
+            }
+            for (int64_t c = 0; c < n; ++c) {
+                const uint64_t xv = from_i64(x[row * n + c], q);
+                for (int s = 0; s < NPROBE; ++s) {
+                    rhs[s] = addmod(rhs[s], mulmod(xv, v[qi][(size_t) c * NPROBE + s], q), q);
+                }
+            }
+            for (int s = 0; s < NPROBE; ++s) {
+                if (lhs[s] != rhs[s]) {
+                    ok = false;
+                }
+            }
+        });
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------- Compact-MLWE
+
+void tern_weight_decode_all(const tern_weight & w, std::vector<int8_t> & out) {
+    out.resize((size_t) w.n * w.k);
+    const int64_t kt = w.k / R;
+    parallel_for(w.n, [&](int64_t row) {
+        for (int64_t l = 0; l < kt; ++l) {
+            w.decode_block(row, l, &out[(size_t) row * w.k + l * R]);
+        }
+    });
+}
+
+int min_secure_d_lwe(int n_planes) {
+    if (n_planes < 1 || n_planes > 9) {
+        GGML_ABORT("dark-pouw: no Compact-MLWE dimension table entry for %d planes", n_planes);
+    }
+    return CMLWE_D_LWE_BY_PLANES[n_planes];
+}
+
+std::string cmlwe_d_lwe_refusal(int d, int n_planes) {
+    char buf[200];
+    if (n_planes < 1 || n_planes > 9) {
+        snprintf(buf, sizeof buf, "no Compact-MLWE dimension table entry for %d planes", n_planes);
+        return buf;
+    }
+    const int need = CMLWE_D_LWE_BY_PLANES[n_planes];
+    if (d < need) {
+        snprintf(buf, sizeof buf, "d_lwe = %d is below the %d-plane minimum %d (128-bit core-SVP, one corrupt custodian)", d, n_planes, need);
+        return buf;
+    }
+    if (d % 16 != 0) {
+        snprintf(buf, sizeof buf, "d_lwe = %d is not a multiple of 16", d);
+        return buf;
+    }
+    return {};
+}
+
+bool cmlwe_keygen(cmlwe_key & key, int64_t k, int d, const cipher_params & cp, const digest & seed) {
+    if (!cmlwe_d_lwe_refusal(d, cp.n_planes).empty()) {
+        key = cmlwe_key{};
+        return false;
+    }
+    key.d = d;
+    key.k = k;
+    key.cp = cp;
+    key.rows_used = 0;
+    key.batches = 0;
+    for (int party = 0; party < 3; ++party) {
+        auto & st = key.st[party];
+        st.assign((size_t) k * d, 0);
+        parallel_for(d, [&](int64_t dd) {
+            ts h(ds::KEYGEN);
+            const char * tag = "compact_mlwe_sk";
+            h.absorb(seed.data(), 32).absorb(tag, strlen(tag)).absorb_u32((uint32_t) party).absorb_u32((uint32_t) dd);
+            field_stream fs = h.reader();
+            for (int64_t col = 0; col < k; ++col) {
+                const uint32_t v = fs.next_mod(6);
+                st[(size_t) col * d + dd] = v == 0 ? -1 : (v == 1 ? 1 : 0);
+            }
+        });
+    }
+    return true;
+}
+
+bool cmlwe_encrypt(cmlwe_key & key, const int32_t * x, int64_t t_tok, const digest & seed_a, const digest seed_e[3], const digest & seed_m, cmlwe_ct & ct) {
+    if (key.rows_used + (uint64_t) t_tok > CMLWE_SAMPLE_CAP || !cmlwe_d_lwe_refusal(key.d, key.cp.n_planes).empty()) {
+        return false;
+    }
+    key.rows_used += (uint64_t) t_tok;
+    const int64_t k = key.k, d = key.d, t4 = (t_tok + 3) / 4 * 4;
+    const int np = key.cp.n_planes;
+    const uint64_t Q = key.cp.q;
+    ct.t_tok = t_tok;
+    ct.seed_a = seed_a;
+    ct.batch = key.batches++;
+
+    // public A, row by row
+    std::vector<uint64_t> a((size_t) t_tok * d);
+    parallel_for(t_tok, [&](int64_t t) {
+        ts h(ds::KEYGEN);
+        const char * tag = "compact_mlwe_a";
+        h.absorb(seed_a.data(), 32).absorb(tag, strlen(tag)).absorb_u64(ct.batch).absorb_u32((uint32_t) t);
+        field_stream fs = h.reader();
+        for (int64_t q = 0; q < d; ++q) {
+            a[(size_t) t * d + q] = fs.next_below(Q);
+        }
+    });
+    // message shares m_0, m_1 uniform mod Q, m_2 = X - m_0 - m_1; noise e_p in {-1, 0, 1}
+    std::vector<uint64_t> msh[3];
+    std::vector<int8_t> e[3];
+    for (int p = 0; p < 3; ++p) {
+        msh[p].resize((size_t) t_tok * k);
+        e[p].resize((size_t) t_tok * k);
+    }
+    parallel_for(t_tok, [&](int64_t t) {
+        field_stream fm[2], fe[3];
+        for (int p = 0; p < 2; ++p) {
+            ts h(ds::NOISE);
+            const char * tag = "cmlwe_msg_share";
+            h.absorb(seed_m.data(), 32).absorb(tag, strlen(tag)).absorb_u32((uint32_t) p).absorb_u64(ct.batch).absorb_u32((uint32_t) t);
+            fm[p] = h.reader();
+        }
+        for (int p = 0; p < 3; ++p) {
+            ts h(ds::NOISE);
+            const char * tag = "cmlwe_3pc_e";
+            h.absorb(seed_e[p].data(), 32).absorb(tag, strlen(tag)).absorb_u32((uint32_t) p).absorb(seed_a.data(), 32).absorb_u64(ct.batch).absorb_u32((uint32_t) t);
+            fe[p] = h.reader();
+        }
+        for (int64_t c = 0; c < k; ++c) {
+            const size_t q = (size_t) t * k + c;
+            const uint64_t m0 = fm[0].next_below(Q), m1 = fm[1].next_below(Q);
+            const int64_t xv = x[q];
+            const uint64_t xq = xv >= 0 ? (uint64_t) xv : Q - (uint64_t) (-xv);
+            msh[0][q] = m0;
+            msh[1][q] = m1;
+            msh[2][q] = (uint64_t) (((unsigned __int128) xq + 2 * (unsigned __int128) Q - m0 - m1) % Q);
+            for (int p = 0; p < 3; ++p) {
+                e[p][q] = fe[p].next_mod(4) == 0 ? (int8_t) ((int) fe[p].next_mod(2) * 2 - 1) : 0;
+            }
+        }
+    });
+    ct.b.assign(np, std::vector<uint8_t>((size_t) t_tok * k));
+    for (int p = 0; p < 3; ++p) {
+        ct.g[p].assign(np, std::vector<uint8_t>((size_t) t_tok * k));
+    }
+    for (int pl = 0; pl < np; ++pl) {
+        const uint32_t pr = PRIMES[pl];
+        const uint64_t dmod = key.cp.delta % pr;
+        std::vector<int8_t> ac((size_t) t4 * d, 0);
+        for (size_t q = 0; q < (size_t) t_tok * d; ++q) {
+            const uint32_t v = (uint32_t) (a[q] % pr);
+            ac[q] = (int8_t) (v > pr / 2 ? (int) v - (int) pr : (int) v);
+        }
+        for (int p = 0; p < 3; ++p) {
+            auto & g = ct.g[p][pl];
+            gemm_modp(ac.data(), d, key.st[p].data(), d, t4, k, d, pr, [&](int64_t r, int64_t c, int32_t v) {
+                if (r < t_tok) {
+                    g[(size_t) r * k + c] = mod_p(v, pr);
+                }
+            });
+        }
+        auto & b = ct.b[pl];
+        parallel_for(t_tok, [&](int64_t t) {
+            for (int64_t c = 0; c < k; ++c) {
+                const size_t q = (size_t) t * k + c;
+                uint64_t acc = 0;
+                for (int p = 0; p < 3; ++p) {
+                    acc += ct.g[p][pl][q] + dmod * (msh[p][q] % pr) + (uint64_t) (e[p][q] + (int) pr);
+                }
+                b[q] = (uint8_t) (acc % pr);
+            }
+        });
+    }
+    return true;
+}
+
+void cmlwe_decrypt(const cmlwe_key & key, const cmlwe_ct & ct, const tern_weight & w, const std::vector<std::vector<uint8_t>> & y, std::vector<int64_t> & z, cmlwe_dec_timing & tm, const int8_t * w_i8) {
+    const int np = key.cp.n_planes;
+    const int64_t t_tok = ct.t_tok, k = w.k, n = w.n, t4 = (t_tok + 3) / 4 * 4;
+    double t0 = now_ms();
+    std::vector<int8_t> wdec;
+    if (!w_i8) {
+        tern_weight_decode_all(w, wdec);
+        w_i8 = wdec.data();
+    }
+    const int8_t * wi_p = w_i8;
+    // residue of Y - sum_p G_p W per plane
+    std::vector<std::vector<uint8_t>> res(np, std::vector<uint8_t>((size_t) t_tok * n));
+    for (int pl = 0; pl < np; ++pl) {
+        const uint32_t pr = PRIMES[pl];
+        std::vector<int32_t> part((size_t) t_tok * n, 0);
+        for (int p = 0; p < 3; ++p) {
+            std::vector<int8_t> gc((size_t) t4 * k, 0);
+            center_bytes(ct.g[p][pl].data(), gc.data(), (size_t) t_tok * k, pr);
+            gemm_modp(gc.data(), k, wi_p, k, t4, n, k, pr, [&](int64_t r, int64_t c, int32_t v) {
+                if (r < t_tok) {
+                    part[(size_t) r * n + c] += mod_p(v, pr);
+                }
+            });
+        }
+        for (size_t q = 0; q < part.size(); ++q) {
+            res[pl][q] = mod_p((int64_t) y[pl][q] - part[q], pr);
+        }
+    }
+    tm.custodian_ms = now_ms() - t0;
+    t0 = now_ms();
+    // Garner CRT -> centered mod Q -> round(./Delta)
+    uint64_t inv[9] = {};
+    {
+        uint64_t P = 1;
+        for (int pl = 0; pl < np; ++pl) {
+            const uint32_t pr = PRIMES[pl];
+            const uint64_t pm = P % pr;
+            uint64_t iv = 1;
+            for (uint32_t e = pr - 2, b = (uint32_t) pm; e; e >>= 1, b = (uint32_t) ((uint64_t) b * b % pr)) {
+                if (e & 1) {
+                    iv = iv * b % pr;
+                }
+            }
+            inv[pl] = iv;
+            P *= pr;
+        }
+    }
+    const uint64_t Q = key.cp.q;
+    const int64_t delta = (int64_t) key.cp.delta;
+    z.resize((size_t) t_tok * n);
+    parallel_for(t_tok, [&](int64_t t) {
+        for (int64_t c = 0; c < n; ++c) {
+            const size_t q = (size_t) t * n + c;
+            uint64_t xv = res[0][q], P = PRIMES[0];
+            for (int pl = 1; pl < np; ++pl) {
+                const uint32_t pr = PRIMES[pl];
+                const uint64_t diff = (res[pl][q] + pr - xv % pr) % pr;
+                xv += (diff * inv[pl] % pr) * P;
+                P *= pr;
+            }
+            const int64_t cv = xv > Q / 2 ? (int64_t) xv - (int64_t) Q : (int64_t) xv;
+            z[q] = cv >= 0 ? (cv + delta / 2) / delta : -((-cv + delta / 2) / delta);
+        }
+    });
+    tm.combine_ms = now_ms() - t0;
+}
+
+// ---------------------------------------------------------------- threads, misc
+
+namespace {
+struct pool {
+    std::vector<std::thread> workers;
+    std::mutex mu;
+    std::condition_variable cv, done_cv;
+    const std::function<void(int64_t)> * fn = nullptr;
+    std::atomic<int64_t> next{0};
+    int64_t total = 0;
+    int active = 0;
+    uint64_t gen = 0;
+    bool stop = false;
+
+    explicit pool(int n) {
+        for (int i = 0; i < n - 1; ++i) {
+            workers.emplace_back([this] { loop(); });
+        }
+    }
+    ~pool() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop = true;
+        }
+        cv.notify_all();
+        for (auto & w : workers) {
+            w.join();
+        }
+    }
+    void loop() {
+        uint64_t seen = 0;
+        for (;;) {
+            std::unique_lock<std::mutex> lk(mu);
+            cv.wait(lk, [&] { return stop || gen != seen; });
+            if (stop) {
+                return;
+            }
+            seen = gen;
+            const auto * f = fn;
+            const int64_t tot = total;
+            lk.unlock();
+            for (int64_t i; (i = next.fetch_add(1)) < tot;) {
+                (*f)(i);
+            }
+            lk.lock();
+            if (--active == 0) {
+                done_cv.notify_all();
+            }
+        }
+    }
+    void run(int64_t n, const std::function<void(int64_t)> & f) {
+        std::unique_lock<std::mutex> lk(mu);
+        fn = &f;
+        total = n;
+        next = 0;
+        active = (int) workers.size();
+        gen++;
+        lk.unlock();
+        cv.notify_all();
+        for (int64_t i; (i = next.fetch_add(1)) < n;) {
+            f(i);
+        }
+        lk.lock();
+        done_cv.wait(lk, [&] { return active == 0; });
+    }
+};
+
+int g_threads = 0;
+pool * g_pool = nullptr;
+std::mutex g_pool_mu;
+thread_local bool tl_in_pool = false;
+}
+
+int n_threads() {
+    if (g_threads <= 0) {
+        g_threads = (int) std::max(1u, std::thread::hardware_concurrency());
+    }
+    return g_threads;
+}
+
+void set_threads(int n) {
+    std::lock_guard<std::mutex> lk(g_pool_mu);
+    delete g_pool;
+    g_pool = nullptr;
+    g_threads = n;
+}
+
+void parallel_for(int64_t n, const std::function<void(int64_t)> & fn) {
+    if (n <= 0) {
+        return;
+    }
+    if (n == 1 || tl_in_pool || n_threads() == 1) {
+        for (int64_t i = 0; i < n; ++i) {
+            fn(i);
+        }
+        return;
+    }
+    std::lock_guard<std::mutex> lk(g_pool_mu);
+    if (!g_pool) {
+        g_pool = new pool(n_threads());
+    }
+    const std::function<void(int64_t)> wrapped = [&](int64_t i) {
+        const bool prev = tl_in_pool;
+        tl_in_pool = true;
+        fn(i);
+        tl_in_pool = prev;
+    };
+    g_pool->run(n, wrapped);
+}
+
+double now_ms() {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+std::string hex(const uint8_t * d, size_t n) {
+    static const char * hx = "0123456789abcdef";
+    std::string s;
+    for (size_t i = 0; i < n; ++i) {
+        s += hx[d[i] >> 4];
+        s += hx[d[i] & 15];
+    }
+    return s;
+}
+
+} // namespace dpw

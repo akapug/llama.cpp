@@ -1,0 +1,468 @@
+// Dark-PoUW mul_mat hook for libllama (LLAMA_MUL_MAT_HOOK_LIB=libdark-pouw-hook.dylib).
+// Each routed PTQ1_0 matmul: int8 row quantization -> 3-custodian Compact-MLWE encryption -> commitment + header ->
+// fused mining of every prime plane (Metal when available, else CPU) -> denoise -> custodian partial decryption ->
+// CRT + rounding -> optional Freivalds settlement -> rescale to f32.
+//
+// Environment:
+//   DPW_LAYERS=all|a-b,c   layers to route (default all)      DPW_HEAD=0|1        route output.weight (default 1)
+//   DPW_L=127              integer group-scale levels         DPW_D_LWE=0         LWE dimension (0: min_secure_d_lwe
+//                                                                                    per plane count; a smaller value aborts)
+//   DPW_SETTLE=n           Freivalds every n-th call (0 off)   DPW_CHECK=n         compare with f32 every n-th call
+//   DPW_GPU=0|1            use the Metal miner if it loads     DPW_STATS=path      JSON written at exit
+//   DPW_SEED=n             fixed seeds (benchmark only)        DPW_TARGET_BITS=20  ticket target 2^(64-bits)
+#include "dark-pouw.h"
+#ifdef DPW_HAVE_METAL
+#include "dark-pouw-metal.h"
+#endif
+#include "ggml.h"
+#include "llama.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <mutex>
+#include <set>
+#include <sstream>
+#include <string>
+#include <vector>
+
+using namespace dpw;
+
+namespace {
+
+struct weight_entry {
+    tern_weight w;
+    cipher_params cp{};
+    std::vector<digest> leaves;
+    double setup_ms = 0;
+#ifdef DPW_HAVE_METAL
+    gpu_weight * gw = nullptr;
+#endif
+};
+
+struct phase_sum {
+    double quant = 0, enc = 0, commit = 0, prep = 0, mine = 0, denoise = 0, custodian = 0, combine = 0, settle = 0, check = 0, total = 0;
+    void add(const phase_sum & o) {
+        quant += o.quant; enc += o.enc; commit += o.commit; prep += o.prep; mine += o.mine; denoise += o.denoise;
+        custodian += o.custodian; combine += o.combine; settle += o.settle; check += o.check; total += o.total;
+    }
+};
+
+struct bucket {
+    int64_t calls = 0, rows = 0, planes = 0;
+    double useful_ops = 0;
+    phase_sum ms;
+};
+
+struct state {
+    std::mutex mu;
+    bool all_layers = true;
+    std::set<int> layers;
+    bool head = true;
+    int L = 127, d_lwe = 0, settle_every = 0, check_every = 0, target_bits = 20;
+    bool use_gpu = true, fixed_seed = false;
+    uint64_t seed = 0;
+    std::string stats_path = "dark_pouw_stats.json";
+
+    std::map<const void *, weight_entry> weights;
+    std::map<int64_t, cmlwe_key> keys;
+    int64_t rekeys = 0;
+    uint64_t calls = 0, settles = 0, settle_fail = 0, checks = 0, winners = 0;
+    double check_err_max = 0, check_err_sum = 0, setup_ms = 0;
+    uint64_t best = UINT64_MAX;
+    std::string best_where;
+    digest chain{};
+    std::map<int64_t, bucket> by_t;
+    std::map<std::string, bucket> by_kind;
+    std::string backend = "cpu";
+#ifdef DPW_HAVE_METAL
+    gpu_ctx * g = nullptr;
+#endif
+    bool gpu_checked = false;
+    bool gpu_ok = true;
+};
+
+state * S = nullptr;
+
+int layer_of(const char * name) {
+    int il = -1;
+    if (sscanf(name, "blk.%d.", &il) == 1) {
+        return il;
+    }
+    return -1;
+}
+
+std::string kind_of(const char * name) {
+    const char * p = strchr(name, '.');
+    if (strncmp(name, "blk.", 4) == 0 && p) {
+        p = strchr(p + 1, '.');
+        return p ? std::string(p + 1) : name;
+    }
+    return name;
+}
+
+digest draw(const char * label, uint64_t ctr) {
+    if (S->fixed_seed) {
+        ts h(ds::SEED);
+        h.absorb_u64(S->seed).absorb(label, strlen(label)).absorb_u64(ctr);
+        return h.digest_out();
+    }
+    digest d;
+    FILE * f = fopen("/dev/urandom", "rb");
+    GGML_ASSERT(f && fread(d.data(), 1, 32, f) == 32);
+    fclose(f);
+    return d;
+}
+
+bool want(const ggml_tensor * w, void *) {
+    if (strcmp(w->name, "output.weight") == 0) {
+        return S->head;
+    }
+    const int il = layer_of(w->name);
+    if (il < 0) {
+        return false;
+    }
+    return S->all_layers || S->layers.count(il) > 0;
+}
+
+weight_entry & get_weight(const ggml_tensor * w) {
+    auto it = S->weights.find(w->data);
+    if (it != S->weights.end()) {
+        return it->second;
+    }
+    const double t0 = now_ms();
+    weight_entry & e = S->weights[w->data];
+    e.w.k = w->ne[0];
+    e.w.n = w->ne[1];
+    e.w.blocks = (const uint8_t *) w->data;
+    if (S->L > 1) {
+        tern_weight_set_scales(e.w, S->L);
+    } else {
+        e.w.row_scale.assign((size_t) e.w.n, 0.0f);
+        // pure ternary: keep only the first group scale of each row
+        for (int64_t r = 0; r < e.w.n; ++r) {
+            e.w.row_scale[r] = ptq1_0_scale(e.w.blocks + (size_t) r * (e.w.k / R) * PTQ1_BLOCK_BYTES);
+        }
+    }
+    e.cp = choose_params(e.w.k, S->L);
+    if (S->d_lwe > 0) {
+        const std::string why = cmlwe_d_lwe_refusal(S->d_lwe, e.cp.n_planes);
+        if (!why.empty()) {
+            GGML_ABORT("dark-pouw: weight K=%lld L=%d needs %d planes: %s (DPW_D_LWE)", (long long) e.w.k, S->L, e.cp.n_planes, why.c_str());
+        }
+    }
+    e.leaves = weight_leaves(e.w, e.cp.n_planes);
+#ifdef DPW_HAVE_METAL
+    if (S->g) {
+        e.gw = gpu_weight_upload(S->g, e.w);
+    }
+#endif
+    e.setup_ms = now_ms() - t0;
+    S->setup_ms += e.setup_ms;
+    return e;
+}
+
+void compute(ggml_tensor * dst, const ggml_tensor * wt, const ggml_tensor * xt, void *) {
+    std::lock_guard<std::mutex> lk(S->mu);
+    const double t_all = now_ms();
+    GGML_ASSERT(xt->type == GGML_TYPE_F32 && ggml_is_contiguous(xt) && ggml_is_contiguous(dst));
+    weight_entry & we = get_weight(wt);
+    const tern_weight & w = we.w;
+    const cipher_params & cp = we.cp;
+    const int64_t K = w.k, N = w.n;
+    const int64_t T = ggml_nelements(xt) / K;
+    const float * x = (const float *) xt->data;
+    float * y = (float *) dst->data;
+    const uint64_t call = S->calls++;
+    phase_sum ms;
+
+    // 1. int8 rows
+    double t0 = now_ms();
+    std::vector<int32_t> xi((size_t) (T * K));
+    std::vector<float> sx((size_t) T);
+    for (int64_t t = 0; t < T; ++t) {
+        float amax = 0.0f;
+        for (int64_t q = 0; q < K; ++q) amax = std::max(amax, std::fabs(x[t * K + q]));
+        sx[t] = amax > 0.0f ? amax / 127.0f : 1.0f;
+        const float inv = 1.0f / sx[t];
+        for (int64_t q = 0; q < K; ++q) xi[t * K + q] = (int32_t) std::lround(x[t * K + q] * inv);
+    }
+    ms.quant = now_ms() - t0;
+
+    // 2. encryption under the custodians' key for this K (fresh key when the sample cap is reached)
+    t0 = now_ms();
+    cmlwe_key & key = S->keys[K];
+    if (key.k != K || key.rows_used + (uint64_t) T > CMLWE_SAMPLE_CAP) {
+        if (key.k == K) S->rekeys++;
+        const int d = S->d_lwe > 0 ? S->d_lwe : min_secure_d_lwe(cp.n_planes);
+        if (!cmlwe_keygen(key, K, d, cp, draw("cmlwe/keygen", call))) {
+            GGML_ABORT("dark-pouw: refusing Compact-MLWE key for K=%lld: %s (DPW_D_LWE)", (long long) K, cmlwe_d_lwe_refusal(d, cp.n_planes).c_str());
+        }
+    }
+    const digest se[3] = {draw("cmlwe/seed_e0", call), draw("cmlwe/seed_e1", call), draw("cmlwe/seed_e2", call)};
+    cmlwe_ct ct;
+    GGML_ASSERT(cmlwe_encrypt(key, xi.data(), T, draw("cmlwe/seed_a", call), se, draw("cmlwe/seed_m", call), ct));
+    ms.enc = now_ms() - t0;
+
+    // W as int8 once per call (CPU miner, denoise, custodians)
+    t0 = now_ms();
+    std::vector<int8_t> w_i8;
+    tern_weight_decode_all(w, w_i8);
+    ms.quant += now_ms() - t0;
+
+    // 3. miner: commitment over the ciphertext planes and the weight planes, header
+    t0 = now_ms();
+    const int64_t M = (T + R - 1) / R * R;
+    job jb;
+    jb.m = M; jb.k = K; jb.n = N; jb.n_planes = cp.n_planes; jb.w = &w; jb.w_i8 = w_i8.data();
+    jb.a.assign(cp.n_planes, std::vector<uint8_t>());
+    for (int t = 0; t < cp.n_planes; ++t) {
+        jb.a[t].assign((size_t) (M * K), 0);
+        std::copy(ct.b[t].begin(), ct.b[t].end(), jb.a[t].begin());
+    }
+    jb.commit(&we.leaves);
+    header h;
+    h.sigma = S->chain;
+    h.eta = call;
+    h.root = jb.tree.root();
+    ms.commit = now_ms() - t0;
+
+    // 4. mine every plane
+    const uint64_t target = UINT64_MAX >> S->target_bits;
+    std::vector<std::vector<uint8_t>> yp(cp.n_planes);
+    mine_stats st_all;
+    for (int t = 0; t < cp.n_planes; ++t) {
+        t0 = now_ms();
+        plane_prep pp = prepare_plane(jb, h, t);
+        ms.prep += now_ms() - t0;
+        t0 = now_ms();
+        std::vector<uint8_t> c_prime;
+        mine_stats st;
+        bool done = false;
+#ifdef DPW_HAVE_METAL
+        if (S->g && S->gpu_ok) {
+            gpu_run run;
+            std::string err;
+            std::vector<mine_stats> tiles_gpu;
+            done = gpu_mine_plane(S->g, we.gw, M, K, N, t, h, pp.a1.data(), pp.pl.data(), pp.nz.fr.data(), target, GPU_HASH, T, c_prime, st, &tiles_gpu, run, err);
+            if (done && !S->gpu_checked) {
+                // first call: the GPU transcript must equal the CPU reference bit for bit
+                std::vector<uint8_t> c_cpu;
+                mine_stats st_cpu;
+                std::vector<mine_stats> tiles_cpu;
+                mine_plane_cpu(jb, h, t, pp, target, transcript::product_tile, true, T, c_cpu, st_cpu, &tiles_cpu);
+                bool same = c_cpu == c_prime && tiles_cpu.size() == tiles_gpu.size();
+                for (size_t q = 0; same && q < tiles_cpu.size(); ++q) {
+                    same = tiles_cpu[q].best == tiles_gpu[q].best && tiles_cpu[q].winners == tiles_gpu[q].winners;
+                }
+                S->gpu_checked = true;
+                S->gpu_ok = same;
+                fprintf(stderr, "dark-pouw: Metal miner %s the CPU reference\n", same ? "matches" : "DOES NOT MATCH; using CPU");
+                if (!same) {
+                    c_prime = c_cpu;
+                    st = st_cpu;
+                }
+            }
+            if (!done) {
+                fprintf(stderr, "dark-pouw: Metal miner failed (%s); using CPU\n", err.c_str());
+                S->gpu_ok = false;
+            }
+        }
+#endif
+        if (!done) {
+            mine_plane_cpu(jb, h, t, pp, target, transcript::product_tile, true, T, c_prime, st);
+        }
+        ms.mine += now_ms() - t0;
+        t0 = now_ms();
+        denoise_plane(jb, t, pp, c_prime, T, yp[t]);
+        ms.denoise += now_ms() - t0;
+        if (st.best < st_all.best) {
+            st_all = st;
+            S->best_where = std::string(wt->name) + " plane " + std::to_string(t) + " call " + std::to_string(call);
+        }
+        st_all.winners += st.winners;
+    }
+    S->winners += st_all.winners;
+    if (st_all.best < S->best) S->best = st_all.best;
+    {
+        ts hc(ds::TICKET);
+        hc.absorb(S->chain.data(), 32).absorb(h.root.data(), 32).absorb_u64(st_all.best);
+        S->chain = hc.digest_out();
+    }
+
+    // 5. custodians decrypt the active rows
+    std::vector<int64_t> z;
+    cmlwe_dec_timing dt;
+    cmlwe_decrypt(key, ct, w, yp, z, dt, w_i8.data());
+    ms.custodian = dt.custodian_ms;
+    ms.combine = dt.combine_ms;
+
+    // 6. settlement of the exact integer product
+    if (S->settle_every > 0 && call % (uint64_t) S->settle_every == 0) {
+        t0 = now_ms();
+        std::vector<int64_t> xa(xi.begin(), xi.end());
+        const bool ok = settle_integer_gemm(xa.data(), T, K, w, z.data(), 127, h.root);
+        S->settles++;
+        S->settle_fail += !ok;
+        ms.settle = now_ms() - t0;
+    }
+
+    for (int64_t t = 0; t < T; ++t) {
+        for (int64_t c = 0; c < N; ++c) {
+            y[t * N + c] = sx[t] * w.row_scale[c] * (float) z[t * N + c];
+        }
+    }
+
+    // 7. accuracy against the f32 PTQ1_0 product on 64 sampled columns
+    if (S->check_every > 0 && call % (uint64_t) S->check_every == 0) {
+        t0 = now_ms();
+        double num = 0, den = 0;
+        int8_t tr[R];
+        for (int s = 0; s < 64; ++s) {
+            const int64_t c = (int64_t) ((call * 7919 + (uint64_t) s * 104729) % (uint64_t) N);
+            for (int64_t t = 0; t < T; ++t) {
+                double ref = 0;
+                for (int64_t l = 0; l < K / R; ++l) {
+                    const uint8_t * blk = w.blocks + (size_t) (c * (K / R) + l) * PTQ1_BLOCK_BYTES;
+                    ptq1_0_decode_trits(blk, tr);
+                    double sb = 0;
+                    for (int e = 0; e < R; ++e) sb += tr[e] * (double) x[t * K + l * R + e];
+                    ref += sb * ptq1_0_scale(blk);
+                }
+                const double d = y[t * N + c] - ref;
+                num += d * d;
+                den += ref * ref;
+            }
+        }
+        const double rel = den > 0 ? std::sqrt(num / den) : 0.0;
+        S->checks++;
+        S->check_err_sum += rel;
+        S->check_err_max = std::max(S->check_err_max, rel);
+        ms.check = now_ms() - t0;
+    }
+    ms.total = now_ms() - t_all - ms.check;
+
+    const double ops = 2.0 * (double) T * K * N;
+    for (bucket * b : {&S->by_t[T], &S->by_kind[kind_of(wt->name)]}) {
+        b->calls++;
+        b->rows += T;
+        b->planes += cp.n_planes;
+        b->useful_ops += ops;
+        b->ms.add(ms);
+    }
+}
+
+void write_stats() {
+    if (!S) return;
+    std::lock_guard<std::mutex> lk(S->mu);
+    auto phases = [](const phase_sum & p) {
+        std::ostringstream o;
+        o << "{\"quant\": " << p.quant << ", \"encrypt\": " << p.enc << ", \"commit\": " << p.commit << ", \"prep\": " << p.prep << ", \"mine\": " << p.mine
+          << ", \"denoise\": " << p.denoise << ", \"custodian_decrypt\": " << p.custodian << ", \"crt_round\": " << p.combine << ", \"settle\": " << p.settle
+          << ", \"total\": " << p.total << "}";
+        return o.str();
+    };
+    std::string backend = S->backend;
+    for (char & c : backend) {
+        if (c == '"' || c == '\\' || c == '\n') c = ' ';
+    }
+    std::ostringstream js;
+    js << "{\n  \"backend\": \"" << backend << "\",\n  \"L\": " << S->L << ", \"d_lwe_override\": " << S->d_lwe << ", \"route_head\": " << (S->head ? "true" : "false")
+       << ", \"threads\": " << n_threads() << ",\n  \"calls\": " << S->calls << ", \"rekeys\": " << S->rekeys << ", \"weights_prepared\": " << S->weights.size()
+       << ", \"weight_setup_ms_total\": " << S->setup_ms << ",\n  \"settlements\": " << S->settles << ", \"settlement_failures\": " << S->settle_fail
+       << ", \"checks\": " << S->checks << ", \"rel_err_mean\": " << (S->checks ? S->check_err_sum / S->checks : 0.0) << ", \"rel_err_max\": " << S->check_err_max
+       << ",\n  \"best_ticket\": " << S->best << ", \"best_at\": \"" << S->best_where << "\", \"winners\": " << S->winners << ",\n  \"by_tokens\": {";
+    bool first = true;
+    for (const auto & kv : S->by_t) {
+        const bucket & b = kv.second;
+        js << (first ? "\n" : ",\n") << "    \"" << kv.first << "\": {\"calls\": " << b.calls << ", \"rows\": " << b.rows << ", \"useful_gops\": " << b.useful_ops / 1e9
+           << ", \"ms\": " << phases(b.ms) << "}";
+        first = false;
+    }
+    js << "\n  },\n  \"keys_by_k\": {";
+    first = true;
+    for (const auto & kv : S->keys) {
+        js << (first ? "\n" : ",\n") << "    \"" << kv.first << "\": {\"n_planes\": " << kv.second.cp.n_planes << ", \"d_lwe\": " << kv.second.d << "}";
+        first = false;
+    }
+    js << "\n  },\n  \"by_tensor_kind\": {";
+    first = true;
+    for (const auto & kv : S->by_kind) {
+        const bucket & b = kv.second;
+        js << (first ? "\n" : ",\n") << "    \"" << kv.first << "\": {\"calls\": " << b.calls << ", \"rows\": " << b.rows << ", \"useful_gops\": " << b.useful_ops / 1e9
+           << ", \"ms\": " << phases(b.ms) << "}";
+        first = false;
+    }
+    js << "\n  }\n}\n";
+    std::ofstream(S->stats_path) << js.str();
+    fprintf(stderr, "dark-pouw: %llu calls, stats in %s\n", (unsigned long long) S->calls, S->stats_path.c_str());
+}
+
+int env_int(const char * k, int def) {
+    const char * v = getenv(k);
+    return v ? atoi(v) : def;
+}
+
+llama_mul_mat_hook_i g_hook;
+
+} // namespace
+
+extern "C" __attribute__((visibility("default"))) const llama_mul_mat_hook_i * llama_mul_mat_hook_register(void) {
+    if (!S) {
+        S = new state();
+        if (const char * v = getenv("DPW_LAYERS")) {
+            const std::string s = v;
+            if (s != "all") {
+                S->all_layers = false;
+                std::stringstream ss(s);
+                std::string it;
+                while (std::getline(ss, it, ',')) {
+                    int a = 0, b = 0;
+                    if (sscanf(it.c_str(), "%d-%d", &a, &b) == 2) {
+                        for (int q = a; q <= b; ++q) S->layers.insert(q);
+                    } else {
+                        S->layers.insert(atoi(it.c_str()));
+                    }
+                }
+            }
+        }
+        S->head = env_int("DPW_HEAD", 1) != 0;
+        S->L = env_int("DPW_L", 127);
+        S->d_lwe = env_int("DPW_D_LWE", 0);
+        if (S->d_lwe < 0 || S->d_lwe % 16 != 0) {
+            GGML_ABORT("dark-pouw: DPW_D_LWE=%d must be 0 (per-plane-count minimum) or a positive multiple of 16", S->d_lwe);
+        }
+        S->settle_every = env_int("DPW_SETTLE", 0);
+        S->check_every = env_int("DPW_CHECK", 0);
+        S->target_bits = env_int("DPW_TARGET_BITS", 20);
+        S->use_gpu = env_int("DPW_GPU", 1) != 0;
+        if (const char * v = getenv("DPW_SEED")) {
+            S->fixed_seed = true;
+            S->seed = strtoull(v, nullptr, 0);
+        }
+        if (const char * v = getenv("DPW_STATS")) S->stats_path = v;
+        if (const char * v = getenv("DPW_THREADS")) set_threads(atoi(v));
+#ifdef DPW_HAVE_METAL
+        if (S->use_gpu) {
+            std::string err;
+            S->g = gpu_init(err);
+            if (S->g) {
+                S->backend = "metal: " + gpu_desc(S->g);
+            } else {
+                S->backend = "cpu (metal unavailable: " + err.substr(0, 160) + ")";
+            }
+        }
+#endif
+        fprintf(stderr, "dark-pouw: miner backend %s, L=%d, d_lwe=%s, threads %d\n", S->backend.c_str(), S->L,
+                S->d_lwe > 0 ? std::to_string(S->d_lwe).c_str() : "per plane count", n_threads());
+        atexit(write_stats);
+    }
+    g_hook.want = want;
+    g_hook.compute = compute;
+    g_hook.user_data = nullptr;
+    return &g_hook;
+}
