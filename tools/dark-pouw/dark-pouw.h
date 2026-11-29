@@ -242,11 +242,18 @@ bool verify_tile(const header & h, int64_t m, int64_t k, int64_t n, int n_planes
 // Registry record of one weight at one plane count: the Merkle root over weight_leaves(w, n_planes) on their own
 // (the same leaves, order and zero padding as the B part of every job tree). Same root as the crate's
 // weight_binding::WeightTree for the same weight planes.
+// min_block_rank is the smallest rank of an R x R block W_{l,j} modulo any plane prime; a record below R - RANK_SLACK
+// is not admissible (a zero or low-rank block makes the stacked factorization cheap there for every miner).
+constexpr int RANK_SLACK = 8;
 struct registered_weight {
     int64_t k = 0, n = 0;
     int n_planes = 0;
+    int min_block_rank = 0;
     digest root{};
+    bool admissible() const { return min_block_rank >= R - RANK_SLACK; }
 };
+// Rank of an r x r matrix of residues < p over GF(p).
+int rank_mod_p(const uint8_t * m, int r, uint32_t p);
 // The record and, if tree is given, the tree whose paths open B strips against it.
 registered_weight register_weight(const tern_weight & w, int n_planes, merkle * tree = nullptr);
 // Path of the proof's B strip (t, l, j, sv) in a register_weight tree.

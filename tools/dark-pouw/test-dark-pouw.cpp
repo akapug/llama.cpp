@@ -231,6 +231,12 @@ int main(int argc, char ** argv) {
         check(!verify_tile_registered(hz, m, k, n, n_planes, pz, easy, w_reg, weight_opening(w_tree, k, n, pz)) &&
                   !verify_tile_registered(hz, m, k, n, n_planes, pz, easy, w_reg, weight_opening(wz_tree, k, n, pz)),
               "registered-weight verifier rejects the cheater's proof");
+        check(w_reg.admissible(), "the test weight is admissible (full-rank blocks)");
+        merkle wz_tree2;
+        const registered_weight zreg = register_weight(wz, n_planes, &wz_tree2);
+        check(zreg.min_block_rank == 0 && !zreg.admissible() &&
+                  !verify_tile_registered(hz, m, k, n, n_planes, pz, easy, zreg, weight_opening(wz_tree2, k, n, pz)),
+              "a zero weight's own record is inadmissible: registering B = 0 does not help the cheater");
         registered_weight other = w_reg;
         other.n_planes = n_planes - 1;
         tile_proof ph = prove_tile(jb, h, 0, solve_plane_cpu(jb, h, 0, easy, transcript::product_tile, true, m).st);

@@ -1470,6 +1470,44 @@ static size_t weight_leaf_index(int64_t k, int64_t n, int t, int bl, int bj, int
     return (size_t) t * (size_t) ((k / R) * (n / SUB)) + ((size_t) bl * (n / R) + bj) * (R / SUB) + sv;
 }
 
+int rank_mod_p(const uint8_t * m, int r, uint32_t p) {
+    std::vector<uint32_t> a(m, m + (size_t) r * r);
+    int rank = 0;
+    for (int col = 0; col < r && rank < r; ++col) {
+        int piv = -1;
+        for (int row = rank; row < r; ++row) {
+            if (a[(size_t) row * r + col] != 0) {
+                piv = row;
+                break;
+            }
+        }
+        if (piv < 0) {
+            continue;
+        }
+        for (int k = 0; k < r; ++k) {
+            std::swap(a[(size_t) piv * r + k], a[(size_t) rank * r + k]);
+        }
+        uint32_t inv = 1;
+        for (uint32_t e = p - 2, b = a[(size_t) rank * r + col]; e; e >>= 1, b = b * b % p) {
+            if (e & 1) {
+                inv = inv * b % p;
+            }
+        }
+        for (int row = 0; row < r; ++row) {
+            const uint32_t v = a[(size_t) row * r + col];
+            if (row == rank || v == 0) {
+                continue;
+            }
+            const uint32_t c = v * inv % p;
+            for (int k = col; k < r; ++k) {
+                a[(size_t) row * r + k] = (a[(size_t) row * r + k] + (p - c) * a[(size_t) rank * r + k]) % p;
+            }
+        }
+        ++rank;
+    }
+    return rank;
+}
+
 registered_weight register_weight(const tern_weight & w, int n_planes, merkle * tree) {
     merkle local;
     merkle & mt = tree ? *tree : local;
@@ -1479,6 +1517,26 @@ registered_weight register_weight(const tern_weight & w, int n_planes, merkle * 
     rw.n = w.n;
     rw.n_planes = n_planes;
     rw.root = mt.root();
+    // smallest rank of a block W_{l,j} (K-rows l*R.., N-columns j*R..) modulo any plane prime
+    const int64_t kt = w.k / R, nt = w.n / R;
+    std::vector<int> ranks((size_t) kt * nt * n_planes, R);
+    parallel_for(kt * nt, [&](int64_t blk) {
+        const int64_t bl = blk / nt, bj = blk % nt;
+        std::vector<int8_t> cols((size_t) R * R); // cols[c * R + kk] = W[bl R + kk][bj R + c]
+        for (int c = 0; c < R; ++c) {
+            w.decode_block(bj * R + c, bl, &cols[(size_t) c * R]);
+        }
+        std::vector<uint8_t> m((size_t) R * R);
+        for (int t = 0; t < n_planes; ++t) {
+            for (int kk = 0; kk < R; ++kk) {
+                for (int c = 0; c < R; ++c) {
+                    m[(size_t) kk * R + c] = mod_p(cols[(size_t) c * R + kk], PRIMES[t]);
+                }
+            }
+            ranks[(size_t) blk * n_planes + t] = rank_mod_p(m.data(), R, PRIMES[t]);
+        }
+    });
+    rw.min_block_rank = *std::min_element(ranks.begin(), ranks.end());
     return rw;
 }
 
@@ -1488,7 +1546,7 @@ std::vector<digest> weight_opening(const merkle & wtree, int64_t k, int64_t n, c
 
 bool verify_tile_registered(const header & h, int64_t m, int64_t k, int64_t n, int n_planes, const tile_proof & pf, uint64_t target,
                             const registered_weight & w, const std::vector<digest> & w_path) {
-    if (k != w.k || n != w.n || n_planes != w.n_planes || !verify_tile(h, m, k, n, n_planes, pf, target)) {
+    if (!w.admissible() || k != w.k || n != w.n || n_planes != w.n_planes || !verify_tile(h, m, k, n, n_planes, pf, target)) {
         return false;
     }
     const digest leaf = strip_leaf_hash('B', pf.t, pf.l, pf.j, pf.sv, pf.b_strip.data(), pf.b_strip.size());
