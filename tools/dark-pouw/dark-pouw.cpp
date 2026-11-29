@@ -618,15 +618,59 @@ static inline void dot4x4(const int8_t * X, int64_t ldx, const int8_t * Yt, int6
 #endif
 }
 
+// 1 x 4 output block, depth multiple of 16 (the rows % 4 remainder of gemm_i8_tn, e.g. a T = 1 decode row)
+static inline void dot1x4(const int8_t * X, const int8_t * Yt, int64_t ldy, int64_t depth, int32_t out[4]) {
+#if defined(__ARM_FEATURE_DOTPROD)
+    int32x4_t acc[4] = {vdupq_n_s32(0), vdupq_n_s32(0), vdupq_n_s32(0), vdupq_n_s32(0)};
+    for (int64_t kk = 0; kk < depth; kk += 16) {
+        const int8x16_t x0 = vld1q_s8(X + kk);
+        for (int b = 0; b < 4; ++b) {
+            acc[b] = vdotq_s32(acc[b], x0, vld1q_s8(Yt + b * ldy + kk));
+        }
+    }
+    for (int b = 0; b < 4; ++b) {
+        out[b] = vaddvq_s32(acc[b]);
+    }
+#elif defined(__AVX2__)
+    __m256i acc[4] = {_mm256_setzero_si256(), _mm256_setzero_si256(), _mm256_setzero_si256(), _mm256_setzero_si256()};
+    for (int64_t kk = 0; kk < depth; kk += 16) {
+        const __m256i x0 = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *) (X + kk)));
+        for (int b = 0; b < 4; ++b) {
+            acc[b] = _mm256_add_epi32(acc[b], _mm256_madd_epi16(x0, _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *) (Yt + b * ldy + kk)))));
+        }
+    }
+    for (int b = 0; b < 4; ++b) {
+        const __m128i s = _mm_add_epi32(_mm256_castsi256_si128(acc[b]), _mm256_extracti128_si256(acc[b], 1));
+        const __m128i s2 = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4e));
+        out[b] = _mm_cvtsi128_si32(_mm_add_epi32(s2, _mm_shuffle_epi32(s2, 0xb1)));
+    }
+#else
+    for (int b = 0; b < 4; ++b) {
+        const int8_t * yb = Yt + b * ldy;
+        int32_t s = 0;
+        for (int64_t kk = 0; kk < depth; ++kk) {
+            s += (int32_t) X[kk] * yb[kk];
+        }
+        out[b] = s;
+    }
+#endif
+}
+
 void gemm_i8_tn(const int8_t * X, int64_t ldx, const int8_t * Yt, int64_t ldy, int64_t rows, int64_t cols, int64_t depth, int32_t * out, int64_t ldo) {
-    GGML_ASSERT(rows % 4 == 0 && cols % 4 == 0 && depth % 16 == 0);
+    GGML_ASSERT(cols % 4 == 0 && depth % 16 == 0);
     int32_t blk[4][4];
-    for (int64_t u = 0; u < rows; u += 4) {
+    const int64_t rows4 = rows / 4 * 4;
+    for (int64_t u = 0; u < rows4; u += 4) {
         for (int64_t v = 0; v < cols; v += 4) {
             dot4x4(X + u * ldx, ldx, Yt + v * ldy, ldy, depth, blk);
             for (int a = 0; a < 4; ++a) {
                 memcpy(out + (u + a) * ldo + v, blk[a], 16);
             }
+        }
+    }
+    for (int64_t u = rows4; u < rows; ++u) {
+        for (int64_t v = 0; v < cols; v += 4) {
+            dot1x4(X + u * ldx, Yt + v * ldy, ldy, depth, out + u * ldo + v);
         }
     }
 }
@@ -748,8 +792,8 @@ static void denoise_plane_rows(const job & jb, int t, const plane_prep & pp, con
                 for (int64_t l = 0; l < kt; ++l) jb.w->decode_block(j * R + v, l, row + R + l * R);
             }
         }
-        std::vector<int32_t> acc((size_t) n_out4 * R);
-        gemm_i8_tn(u.data(), du, vt.data(), du, n_out4, R, du, acc.data(), R);
+        std::vector<int32_t> acc((size_t) n_out * R);
+        gemm_i8_tn(u.data(), du, vt.data(), du, n_out, R, du, acc.data(), R);
         for (int64_t r = 0; r < n_out; ++r) {
             for (int v = 0; v < R; ++v) {
                 const size_t o = (size_t) r * n + j * R + v;
@@ -1607,13 +1651,11 @@ cipher_params choose_params_3pc(int64_t k, int L, int x_max, int e_max) {
 // Per plane, custodian p's partial G_p W (T x N residues).
 static void custodian_partial(const cmlwe_ct & ct, int p, int pl, int64_t k, int64_t n, const int8_t * w_i8, std::vector<uint8_t> & out) {
     const uint32_t pr = PRIMES[pl];
-    const int64_t t_tok = ct.t_tok, t4 = (t_tok + 3) / 4 * 4;
-    std::vector<int8_t> gc((size_t) t4 * k, 0);
+    const int64_t t_tok = ct.t_tok;
+    std::vector<int8_t> gc((size_t) t_tok * k, 0);
     center_bytes(ct.g[p][pl].data(), gc.data(), (size_t) t_tok * k, pr);
     out.assign((size_t) t_tok * n, 0);
-    gemm_modp(gc.data(), k, w_i8, k, t4, n, k, pr, [&](int64_t r, int64_t c, int32_t v) {
-        if (r < t_tok) out[(size_t) r * n + c] = mod_p(v, pr);
-    });
+    gemm_modp(gc.data(), k, w_i8, k, t_tok, n, k, pr, [&](int64_t r, int64_t c, int32_t v) { out[(size_t) r * n + c] = mod_p(v, pr); });
 }
 
 // Garner CRT of per-plane residues into [0, Q).
