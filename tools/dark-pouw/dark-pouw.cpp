@@ -366,6 +366,102 @@ std::vector<uint8_t> noise_block(const header & h, int t, kind k, int idx, uint3
     }
 }
 
+#if defined(__AVX2__)
+static inline __m256i rotl4(__m256i x, int s) { return _mm256_or_si256(_mm256_slli_epi64(x, s), _mm256_srli_epi64(x, 64 - s)); }
+
+// Keccak-p[1600,12] on four states at once (lane i of every word is state i).
+static void keccak_p12_x4(__m256i st[25]) {
+    for (int rnd = 0; rnd < 12; ++rnd) {
+        __m256i c[5];
+        for (int x = 0; x < 5; ++x) {
+            c[x] = _mm256_xor_si256(_mm256_xor_si256(_mm256_xor_si256(st[x], st[x + 5]), _mm256_xor_si256(st[x + 10], st[x + 15])), st[x + 20]);
+        }
+        for (int x = 0; x < 5; ++x) {
+            const __m256i d = _mm256_xor_si256(c[(x + 4) % 5], rotl4(c[(x + 1) % 5], 1));
+            for (int y = 0; y < 25; y += 5) {
+                st[x + y] = _mm256_xor_si256(st[x + y], d);
+            }
+        }
+        __m256i cur = st[1];
+        for (int t = 0; t < 24; ++t) {
+            const int dst = PI[t];
+            const __m256i tmp = st[dst];
+            st[dst] = rotl4(cur, RHO[t]);
+            cur = tmp;
+        }
+        for (int y = 0; y < 25; y += 5) {
+            const __m256i r0 = st[y], r1 = st[y + 1], r2 = st[y + 2], r3 = st[y + 3], r4 = st[y + 4];
+            st[y + 0] = _mm256_xor_si256(r0, _mm256_andnot_si256(r1, r2));
+            st[y + 1] = _mm256_xor_si256(r1, _mm256_andnot_si256(r2, r3));
+            st[y + 2] = _mm256_xor_si256(r2, _mm256_andnot_si256(r3, r4));
+            st[y + 3] = _mm256_xor_si256(r3, _mm256_andnot_si256(r4, r0));
+            st[y + 4] = _mm256_xor_si256(r4, _mm256_andnot_si256(r0, r1));
+        }
+        st[0] = _mm256_xor_si256(st[0], _mm256_set1_epi64x((long long) RC12[rnd]));
+    }
+}
+#endif
+
+// The first attempt of noise_block for up to four indices of one (header, plane, kind): the same absorb and the same
+// rejection-sampled byte stream as noise_block, with the four TurboSHAKE256 states permuted together (AVX2), else one
+// by one. ok[l] is false when lane l's block needs the GL_r check and fails it; the caller then takes noise_block.
+static void noise_blocks_first_attempt(const header & h, int t, kind k, const int * idx, int lanes, uint32_t p, uint8_t * const * out, bool * ok) {
+    const int r = R;
+    const size_t need = (size_t) r * r;
+#if defined(__AVX2__)
+    uint64_t w[4][25] = {};
+    for (int l = 0; l < 4; ++l) {
+        uint8_t blk[RATE] = {};
+        size_t o = 0;
+        memcpy(blk + o, h.sigma.data(), 32); o += 32;
+        memcpy(blk + o, &h.eta, 8); o += 8;
+        memcpy(blk + o, h.root.data(), 32); o += 32;
+        blk[o++] = (uint8_t) t;
+        blk[o++] = (uint8_t) k;
+        const uint32_t ix = (uint32_t) idx[l < lanes ? l : 0], att = 0;
+        memcpy(blk + o, &ix, 4); o += 4;
+        memcpy(blk + o, &att, 4); o += 4;
+        blk[o] ^= ds::NOISE;
+        blk[RATE - 1] ^= 0x80;
+        memcpy(w[l], blk, RATE);
+    }
+    __m256i st[25];
+    for (int q = 0; q < 25; ++q) {
+        st[q] = _mm256_set_epi64x((long long) w[3][q], (long long) w[2][q], (long long) w[1][q], (long long) w[0][q]);
+    }
+    size_t filled[4] = {0, 0, 0, 0};
+    for (int l = lanes; l < 4; ++l) filled[l] = need;
+    for (;;) {
+        bool all = true;
+        for (int l = 0; l < 4; ++l) all &= filled[l] == need;
+        if (all) break;
+        keccak_p12_x4(st);
+        alignas(32) uint64_t lw[17][4];
+        for (int q = 0; q < 17; ++q) _mm256_store_si256((__m256i *) lw[q], st[q]);
+        for (int l = 0; l < 4; ++l) {
+            for (int q = 0; q < 17 && filled[l] < need; ++q) {
+                uint64_t v = lw[q][l];
+                for (int b = 0; b < 8 && filled[l] < need; ++b, v >>= 8) {
+                    const uint32_t byte = (uint32_t) (v & 0xff);
+                    if (byte < p) out[l][filled[l]++] = (uint8_t) byte;
+                }
+            }
+        }
+    }
+#else
+    for (int l = 0; l < lanes; ++l) {
+        ts x(ds::NOISE);
+        x.absorb(h.sigma.data(), 32).absorb_u64(h.eta).absorb(h.root.data(), 32);
+        const uint8_t tk[2] = {(uint8_t) t, (uint8_t) k};
+        x.absorb(tk, 2).absorb_u32((uint32_t) idx[l]).absorb_u32(0);
+        field_stream fs = x.reader();
+        for (size_t q = 0; q < need; ++q) out[l][q] = (uint8_t) fs.next_mod(p);
+    }
+#endif
+    const bool need_unit = k == ER || k == FL;
+    for (int l = 0; l < lanes; ++l) ok[l] = !need_unit || is_invertible(out[l], r, p);
+}
+
 noise sample_noise(const header & h, int t, int64_t m, int64_t k, int64_t n, uint32_t p) {
     noise nz;
     nz.el.resize((size_t) m * R);
@@ -375,25 +471,37 @@ noise sample_noise(const header & h, int t, int64_t m, int64_t k, int64_t n, uin
     // E_L block q covers rows q R .. q R + rows_in_tile(m, q); a short last block is the row-major prefix of the full
     // R x R block, so a job of m rows sees exactly the first m rows of the noise of the padded job.
     const int64_t mb = row_tiles(m), kb = k / R, nb = n / R;
-    parallel_for(mb + 2 * kb + nb, [&](int64_t q) {
-        if (q < mb) {
-            auto b = noise_block(h, t, EL, (int) q, p);
-            memcpy(&nz.el[(size_t) q * R * R], b.data(), (size_t) rows_in_tile(m, q) * R);
-        } else if (q < mb + kb) {
-            const int64_t l = q - mb;
-            auto b = noise_block(h, t, ER, (int) l, p);
-            for (int row = 0; row < R; ++row) {
-                memcpy(&nz.er[(size_t) row * k + l * R], &b[(size_t) row * R], R);
-            }
-        } else if (q < mb + 2 * kb) {
-            const int64_t l = q - mb - kb;
-            auto b = noise_block(h, t, FL, (int) l, p);
-            memcpy(&nz.fl[(size_t) l * R * R], b.data(), b.size());
+    auto place = [&](kind kd, int64_t q, const uint8_t * b) {
+        if (kd == EL) {
+            memcpy(&nz.el[(size_t) q * R * R], b, (size_t) rows_in_tile(m, q) * R);
+        } else if (kd == ER) {
+            for (int row = 0; row < R; ++row) memcpy(&nz.er[(size_t) row * k + q * R], &b[(size_t) row * R], R);
+        } else if (kd == FL) {
+            memcpy(&nz.fl[(size_t) q * R * R], b, (size_t) R * R);
         } else {
-            const int64_t j = q - mb - 2 * kb;
-            auto b = noise_block(h, t, FR, (int) j, p);
-            for (int row = 0; row < R; ++row) {
-                memcpy(&nz.fr[(size_t) row * n + j * R], &b[(size_t) row * R], R);
+            for (int row = 0; row < R; ++row) memcpy(&nz.fr[(size_t) row * n + q * R], &b[(size_t) row * R], R);
+        }
+    };
+    // tasks: groups of up to four consecutive block indices of one kind
+    struct grp { kind kd; int64_t first; int lanes; };
+    std::vector<grp> groups;
+    const std::pair<kind, int64_t> kinds[4] = {{EL, mb}, {ER, kb}, {FL, kb}, {FR, nb}};
+    for (const auto & kc : kinds) {
+        for (int64_t q = 0; q < kc.second; q += 4) groups.push_back({kc.first, q, (int) std::min<int64_t>(4, kc.second - q)});
+    }
+    parallel_for((int64_t) groups.size(), [&](int64_t gi) {
+        const grp & g = groups[(size_t) gi];
+        std::vector<uint8_t> bufs((size_t) 4 * R * R);
+        uint8_t * outs[4] = {&bufs[0], &bufs[(size_t) R * R], &bufs[(size_t) 2 * R * R], &bufs[(size_t) 3 * R * R]};
+        int idx[4];
+        bool ok[4];
+        for (int l = 0; l < 4; ++l) idx[l] = (int) (g.first + l);
+        noise_blocks_first_attempt(h, t, g.kd, idx, g.lanes, p, outs, ok);
+        for (int l = 0; l < g.lanes; ++l) {
+            if (ok[l]) {
+                place(g.kd, g.first + l, outs[l]);
+            } else {
+                place(g.kd, g.first + l, noise_block(h, t, g.kd, idx[l], p).data());
             }
         }
     });
@@ -762,9 +870,18 @@ void gemm_i8_tn(const int8_t * X, int64_t ldx, const int8_t * Yt, int64_t ldy, i
             }
         }
     }
-    for (int64_t u = rows4; u < rows; ++u) {
+    const int64_t rem = rows - rows4;
+    if (rem == 1) {
         for (int64_t v = 0; v < cols; v += 4) {
-            dot1x4(X + u * ldx, Yt + v * ldy, ldy, depth, out + u * ldo + v);
+            dot1x4(X + rows4 * ldx, Yt + v * ldy, ldy, depth, out + rows4 * ldo + v);
+        }
+    } else if (rem > 1) {
+        // 2 or 3 remainder rows: one zero-padded 4-row pass, so Yt is read once for them, not once per row
+        std::vector<int8_t> xp((size_t) 4 * depth, 0);
+        for (int64_t a = 0; a < rem; ++a) memcpy(&xp[(size_t) a * depth], X + (rows4 + a) * ldx, (size_t) depth);
+        for (int64_t v = 0; v < cols; v += 4) {
+            dot4x4(xp.data(), depth, Yt + v * ldy, ldy, depth, blk);
+            for (int64_t a = 0; a < rem; ++a) memcpy(out + (rows4 + a) * ldo + v, blk[a], 16);
         }
     }
 }
@@ -819,38 +936,38 @@ plane_prep prepare_plane(const job & jb, const header & h, int t) {
     pp.nz = sample_noise(h, t, m, k, n, p);
     pp.noise_ms = now_ms() - t0;
 
-    // A' = A + E_L E_R
+    // Per K-slab l, in one parallel pass: A'_l = A_l + E_L E_{R,l} and P_l = A'_l F_{L,l} (both m x R, mod p)
     pp.a1.resize((size_t) m * k);
-    {
-        auto el = centered(pp.nz.el, p);
-        auto ert = transpose_centered(pp.nz.er.data(), R, k, p);
-        const auto & a = jb.a[t];
-        gemm_modp(el.data(), R, ert.data(), R, m, k, R, p, [&](int64_t r, int64_t c, int32_t v) {
-            pp.a1[(size_t) r * k + c] = mod_p((int64_t) a[(size_t) r * k + c] + v, p);
-        });
-    }
-    // P_{.,l} = A'_{.,l} F_{L,l}
     pp.pl.resize((size_t) m * k);
-    {
-        auto a1c = centered(pp.a1, p);
-        const int64_t kt = k / R;
-        std::vector<int8_t> flt((size_t) k * R); // per slab l: R x R transposed
-        for (int64_t l = 0; l < kt; ++l) {
-            auto blk = transpose_centered(&pp.nz.fl[(size_t) l * R * R], R, R, p);
-            memcpy(&flt[(size_t) l * R * R], blk.data(), blk.size());
-        }
-        parallel_for(kt * ((m + 63) / 64), [&](int64_t q) {
-            const int64_t l = q % kt, b = q / kt;
-            const int64_t r0 = b * 64, rows = std::min<int64_t>(64, m - r0);
-            std::vector<int32_t> tmp((size_t) rows * R);
-            gemm_i8_tn(a1c.data() + r0 * k + l * R, k, &flt[(size_t) l * R * R], R, rows, R, R, tmp.data(), R);
-            for (int64_t r = 0; r < rows; ++r) {
-                for (int c = 0; c < R; ++c) {
-                    pp.pl[(size_t) (r0 + r) * k + l * R + c] = mod_p(tmp[(size_t) r * R + c], p);
-                }
+    const int64_t kt = k / R;
+    auto el = centered(pp.nz.el, p); // m x R
+    const auto & a = jb.a[t];
+    parallel_for(kt, [&](int64_t l) {
+        std::vector<int8_t> ert((size_t) R * R), flt((size_t) R * R), a1c((size_t) m * R);
+        // E_{R,l}^T and F_{L,l}^T (R x R, centered), as gemm_i8_tn's transposed right operand
+        for (int row = 0; row < R; ++row) {
+            for (int c = 0; c < R; ++c) {
+                const uint8_t er = pp.nz.er[(size_t) row * k + l * R + c];
+                const uint8_t fl = pp.nz.fl[(size_t) l * R * R + (size_t) row * R + c];
+                ert[(size_t) c * R + row] = (int8_t) (er > p / 2 ? (int) er - (int) p : (int) er);
+                flt[(size_t) c * R + row] = (int8_t) (fl > p / 2 ? (int) fl - (int) p : (int) fl);
             }
-        });
-    }
+        }
+        std::vector<int32_t> tmp((size_t) m * R);
+        gemm_i8_tn(el.data(), R, ert.data(), R, m, R, R, tmp.data(), R);
+        for (int64_t r = 0; r < m; ++r) {
+            for (int c = 0; c < R; ++c) {
+                const size_t o = (size_t) r * k + l * R + c;
+                const uint8_t v = mod_p((int64_t) a[o] + tmp[(size_t) r * R + c], p);
+                pp.a1[o] = v;
+                a1c[(size_t) r * R + c] = (int8_t) (v > p / 2 ? (int) v - (int) p : (int) v);
+            }
+        }
+        gemm_i8_tn(a1c.data(), R, flt.data(), R, m, R, R, tmp.data(), R);
+        for (int64_t r = 0; r < m; ++r) {
+            for (int c = 0; c < R; ++c) pp.pl[(size_t) r * k + l * R + c] = mod_p(tmp[(size_t) r * R + c], p);
+        }
+    });
     return pp;
 }
 
@@ -1516,7 +1633,7 @@ bool cmlwe_encrypt(cmlwe_key & key, const int32_t * x, int64_t t_tok, const dige
         return false;
     }
     key.rows_used += (uint64_t) t_tok;
-    const int64_t k = key.k, d = key.d, t4 = (t_tok + 3) / 4 * 4;
+    const int64_t k = key.k, d = key.d;
     const int np = key.cp.n_planes;
     const uint64_t Q = key.cp.q;
     ct.t_tok = t_tok;
@@ -1572,22 +1689,25 @@ bool cmlwe_encrypt(cmlwe_key & key, const int32_t * x, int64_t t_tok, const dige
     for (int p = 0; p < 3; ++p) {
         ct.g[p].assign(np, std::vector<uint8_t>((size_t) t_tok * k));
     }
+    // G_p = A S_p for every plane: A's residues of all planes stacked (n_planes T rows), one pass over S_p per custodian
+    std::vector<int8_t> ac((size_t) np * t_tok * d, 0);
+    for (int pl = 0; pl < np; ++pl) {
+        const uint32_t pr = PRIMES[pl];
+        int8_t * dst = &ac[(size_t) pl * t_tok * d];
+        for (size_t q = 0; q < (size_t) t_tok * d; ++q) {
+            const uint32_t v = (uint32_t) (a[q] % pr);
+            dst[q] = (int8_t) (v > pr / 2 ? (int) v - (int) pr : (int) v);
+        }
+    }
+    for (int p = 0; p < 3; ++p) {
+        gemm_modp(ac.data(), d, key.st[p].data(), d, (int64_t) np * t_tok, k, d, 0, [&](int64_t r, int64_t c, int32_t v) {
+            const int64_t pl = r / t_tok;
+            ct.g[p][(size_t) pl][(size_t) (r % t_tok) * k + c] = mod_p(v, PRIMES[pl]);
+        });
+    }
     for (int pl = 0; pl < np; ++pl) {
         const uint32_t pr = PRIMES[pl];
         const uint64_t dmod = key.cp.delta % pr;
-        std::vector<int8_t> ac((size_t) t4 * d, 0);
-        for (size_t q = 0; q < (size_t) t_tok * d; ++q) {
-            const uint32_t v = (uint32_t) (a[q] % pr);
-            ac[q] = (int8_t) (v > pr / 2 ? (int) v - (int) pr : (int) v);
-        }
-        for (int p = 0; p < 3; ++p) {
-            auto & g = ct.g[p][pl];
-            gemm_modp(ac.data(), d, key.st[p].data(), d, t4, k, d, pr, [&](int64_t r, int64_t c, int32_t v) {
-                if (r < t_tok) {
-                    g[(size_t) r * k + c] = mod_p(v, pr);
-                }
-            });
-        }
         auto & b = ct.b[pl];
         parallel_for(t_tok, [&](int64_t t) {
             for (int64_t c = 0; c < k; ++c) {

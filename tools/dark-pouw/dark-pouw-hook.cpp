@@ -11,6 +11,7 @@
 //   DPW_GPU=0|1            use the GPU miner if it loads       DPW_STATS=path      JSON written at exit
 //   DPW_SEED=n             fixed seeds (benchmark only)        DPW_TARGET_BITS=20  ticket target 2^(64-bits)
 //   DPW_PAD=16|128         job rows = T rounded up to 16 (default) or to 128
+//   DPW_DENOISE=auto|rank|rows  denoise path (auto: n_out-row path below 128 active rows; rank: the E_R B' path always)
 //   DPW_COMBINE=3pc|client final combine: rotating-dealer joint rounding into custodian F_p61 shares (default), or
 //                          the client subtracts the three partials and rounds (single-party view of the phase)
 #include "dark-pouw.h"
@@ -76,7 +77,9 @@ struct state {
     std::set<int> layers;
     bool head = true;
     int L = 127, d_lwe = 0, settle_every = 0, check_every = 0, target_bits = 20, pad = SUB;
-    bool use_gpu = true, fixed_seed = false, combine_3pc = true, cache_w8 = true;
+    bool use_gpu = true, fixed_seed = false, combine_3pc = true, cache_w8 = false;
+    std::vector<int8_t> w8_scratch;
+    denoise_path denoise = denoise_path::automatic;
     uint64_t seed = 0;
     std::string stats_path = "dark_pouw_stats.json";
 
@@ -222,16 +225,15 @@ void compute(ggml_tensor * dst, const ggml_tensor * wt, const ggml_tensor * xt, 
     GGML_ASSERT(cmlwe_encrypt(key, xi.data(), T, draw("cmlwe/seed_a", call), se, draw("cmlwe/seed_m", call), ct));
     ms.enc = now_ms() - t0;
 
-    // W as int8 (CPU miner, denoise, custodians): decoded once per weight with DPW_CACHE_W8=1 (default; one byte per
-    // weight entry, 27 GB for Bonsai 27B), else once per call
+    // W as int8 (CPU miner, denoise, custodians): decoded per call into one persistent buffer (no page faults after
+    // the largest weight), or once per weight with DPW_CACHE_W8=1 (one byte per weight entry, 27 GB for Bonsai 27B)
     t0 = now_ms();
-    std::vector<int8_t> w_i8_call;
     if (S->cache_w8 && we.w_i8.empty()) {
         tern_weight_decode_all(w, we.w_i8);
     } else if (!S->cache_w8) {
-        tern_weight_decode_all(w, w_i8_call);
+        tern_weight_decode_all(w, S->w8_scratch);
     }
-    const std::vector<int8_t> & w_i8 = S->cache_w8 ? we.w_i8 : w_i8_call;
+    const std::vector<int8_t> & w_i8 = S->cache_w8 ? we.w_i8 : S->w8_scratch;
     ms.quant += now_ms() - t0;
 
     // 3. miner: commitment over the ciphertext planes and the weight planes, header
@@ -258,7 +260,7 @@ void compute(ggml_tensor * dst, const ggml_tensor * wt, const ggml_tensor * xt, 
     std::vector<std::vector<uint8_t>> yp(cp.n_planes);
     mine_stats st_all;
     // few active rows: denoise every plane in one pass over W after mining them all (denoise_planes_rows)
-    const bool fused_denoise = (T + 3) / 4 * 4 < R;
+    const bool fused_denoise = S->denoise != denoise_path::rank && (S->denoise == denoise_path::rows || (T + 3) / 4 * 4 < R);
     std::vector<plane_prep> pps(fused_denoise ? (size_t) cp.n_planes : 0);
     std::vector<std::vector<uint8_t>> c_primes(fused_denoise ? (size_t) cp.n_planes : 0);
     // Planes in order; with an asynchronous GPU driver plane t + 1's noise and operands are prepared on the CPU while
@@ -343,7 +345,7 @@ void compute(ggml_tensor * dst, const ggml_tensor * wt, const ggml_tensor * xt, 
             c_primes[(size_t) t] = std::move(c_prime);
         } else {
             t0 = now_ms();
-            denoise_plane(jb, t, pp, c_prime, T, yp[t]);
+            denoise_plane(jb, t, pp, c_prime, T, yp[t], S->denoise);
             ms.denoise += now_ms() - t0;
         }
         if (st.best < st_all.best) {
@@ -455,6 +457,7 @@ void write_stats() {
     std::ostringstream js;
     js << "{\n  \"backend\": \"" << backend << "\",\n  \"L\": " << S->L << ", \"d_lwe_override\": " << S->d_lwe << ", \"route_head\": " << (S->head ? "true" : "false")
        << ", \"threads\": " << n_threads() << ", \"pad\": " << S->pad << ", \"combine\": \"" << (S->combine_3pc ? "3pc" : "client") << "\""
+       << ", \"denoise\": \"" << (S->denoise == denoise_path::rank ? "rank" : S->denoise == denoise_path::rows ? "rows" : "auto") << "\""
        << ", \"gpu_checked_vs_cpu\": " << (S->gpu_checked ? "true" : "false") << ", \"gpu_matches_cpu\": " << (S->gpu_checked && S->gpu_ok ? "true" : "false")
        << ", \"gpu_checked_row_counts\": " << S->gpu_checked_m.size() << ", \"gpu_kernel_ms_total\": " << S->gpu_kernel_ms << ",\n  \"calls\": " << S->calls << ", \"rekeys\": " << S->rekeys << ", \"weights_prepared\": " << S->weights.size()
        << ", \"weight_setup_ms_total\": " << S->setup_ms << ",\n  \"settlements\": " << S->settles << ", \"settlement_failures\": " << S->settle_fail
@@ -534,7 +537,13 @@ extern "C" __attribute__((visibility("default"))) const llama_mul_mat_hook_i * l
         S->check_every = env_int("DPW_CHECK", 0);
         S->target_bits = env_int("DPW_TARGET_BITS", 20);
         S->pad = env_int("DPW_PAD", SUB);
-        S->cache_w8 = env_int("DPW_CACHE_W8", 1) != 0;
+        S->cache_w8 = env_int("DPW_CACHE_W8", 0) != 0;
+        if (const char * v = getenv("DPW_DENOISE")) {
+            if (strcmp(v, "auto") == 0) S->denoise = denoise_path::automatic;
+            else if (strcmp(v, "rank") == 0) S->denoise = denoise_path::rank;
+            else if (strcmp(v, "rows") == 0) S->denoise = denoise_path::rows;
+            else GGML_ABORT("dark-pouw: DPW_DENOISE=%s must be auto, rank or rows", v);
+        }
         if (const char * v = getenv("DPW_COMBINE")) {
             if (strcmp(v, "3pc") == 0) {
                 S->combine_3pc = true;
