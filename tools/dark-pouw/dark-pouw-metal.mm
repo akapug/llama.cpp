@@ -1,4 +1,4 @@
-#include "dark-pouw-metal.h"
+#include "dark-pouw-gpu.h"
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -100,6 +100,8 @@ gpu_ctx * gpu_init(std::string & err) {
 void gpu_free(gpu_ctx * ctx) { delete ctx; }
 
 std::string gpu_desc(const gpu_ctx * ctx) { return ctx ? ctx->desc : "none"; }
+
+int gpu_row_multiple(const gpu_ctx *) { return R; }
 
 gpu_weight * gpu_weight_upload(gpu_ctx * ctx, const tern_weight & w) {
     gpu_weight * gw = new gpu_weight();

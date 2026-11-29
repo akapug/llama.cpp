@@ -79,6 +79,15 @@ struct header {
 
 enum kind : uint8_t { EL = 0, ER = 1, FL = 2, FR = 3 };
 
+// Row tiling of an M x K activation job. M is a multiple of SUB, not necessarily of R: the last row tile holds
+// M - (row_tiles - 1) R rows and only its first rows / SUB sub-tile rows are mined, hashed and committed. For
+// M % R == 0 every formula below is the full-tile one.
+inline int64_t row_tiles(int64_t m) { return (m + R - 1) / R; }
+inline int64_t rows_in_tile(int64_t m, int64_t i) { return m - i * R < R ? m - i * R : R; }
+inline int64_t strips_in_tile(int64_t m, int64_t i) { return rows_in_tile(m, i) / SUB; }
+// Merkle leaf index of the A strip (plane t, row tile bi, slab bl, sub-row su); A strips come first, plane-major.
+size_t act_leaf_index(int64_t m, int64_t k, int t, int bi, int bl, int su);
+
 bool is_invertible(const uint8_t * m, int r, uint32_t p);
 std::vector<uint8_t> noise_block(const header & h, int t, kind k, int idx, uint32_t p, int r = R);
 
@@ -169,7 +178,10 @@ struct plane_prep {
 plane_prep prepare_plane(const job & jb, const header & h, int t);
 
 // C = C' - (A F_L) F_R - E_L (E_R B') mod p on the first n_out rows
-void denoise_plane(const job & jb, int t, const plane_prep & pp, const std::vector<uint8_t> & c_prime, int64_t n_out, std::vector<uint8_t> & c);
+// automatic: the n_out-row path when n_out < R (cost n_out K N), else the rank-2R path (cost R K N); both are exact.
+enum class denoise_path { automatic, rank, rows };
+void denoise_plane(const job & jb, int t, const plane_prep & pp, const std::vector<uint8_t> & c_prime, int64_t n_out, std::vector<uint8_t> & c,
+                   denoise_path path = denoise_path::automatic);
 
 // fused K-loop mining on the noised operands: C' (first n_out rows) and transcript stats
 void mine_plane_cpu(const job & jb, const header & h, int t, const plane_prep & pp, uint64_t target, transcript tm, bool do_hash, int64_t n_out,
@@ -254,6 +266,43 @@ bool cmlwe_encrypt(cmlwe_key & key, const int32_t * x, int64_t t_tok, const dige
 struct cmlwe_dec_timing {
     double custodian_ms = 0, combine_ms = 0;
 };
+
+// Rotating-dealer joint rounding Z_Q -> Z -> F_p61 (port of the reference crate's JointRoundParams, same streams and
+// masks). Custodian shares u_p in [0, Q) of phase + offset (offset = m_bias Delta + Delta / 4, added by custodian 0)
+// become additive F_p61 shares of floor((phase + offset) / Delta) - m_bias = m, exact whenever phase = Delta m + e with
+// |e| < Delta / 4 and -m_bias <= m <= msg_max(). The dealer of entry idx is custodian idx mod 3; it sees only masked
+// values, and the two others open only z = sum_p u_p + pad mod Q (uniform) and a masked low part mod 2^delta_bits.
+constexpr uint32_t JR_RLO_MASK_BITS = 96, JR_BIT_MASK_BITS = 52;
+constexpr uint64_t P61_PRIME = (1ULL << 61) - (1ULL << 54) + 1;
+struct joint_round {
+    uint64_t q = 0, h = 0, m_bias = 0, inv_delta = 0;
+    uint32_t delta_bits = 0;
+    // empty when (q, delta_bits, m_bias) is a valid instance, else why not
+    static std::string refusal(uint64_t q, uint32_t delta_bits, uint64_t m_bias);
+    joint_round(uint64_t q, uint32_t delta_bits, uint64_t m_bias);
+    uint64_t delta() const { return 1ULL << delta_bits; }
+    uint64_t offset() const { return m_bias * delta() + delta() / 4; }
+    int64_t msg_max() const { return (int64_t) ((h - delta() / 2) / delta()) - (int64_t) m_bias; }
+    std::array<uint64_t, 3> round_entry(size_t idx, const uint64_t u[3], field_stream & stq, field_stream & stp) const;
+};
+// Per-64-entry dealer streams of the crate's distributed decryption ("cmlwe_dist_qpt6_blk" / "cmlwe_dist_po2_blk").
+void joint_round_streams(const digest & mask_seed, uint64_t blk, field_stream & stq, field_stream & stp);
+
+// Parameters of the 3-party combine for one weight: Delta > 4 e_max K L (so |e W| < Delta / 4 in the worst case),
+// m_bias = K x_max L, and the fewest planes whose Q holds the whole message window. Plane count and Delta can differ
+// from choose_params, which sizes Delta for the single-party rounding (|e W| < Delta / 2).
+cipher_params choose_params_3pc(int64_t k, int L, int x_max = 127, int e_max = 3);
+
+struct cmlwe_shares {
+    std::array<std::vector<uint64_t>, 3> z; // custodian p's F_p61 share of X W_int, T x N
+};
+// 3-party combine: custodian p reduces its own partials G_p W (custodian 0 also the miner output Y) by CRT to a share of
+// the phase mod Q, then the joint rounding turns the three shares into F_p61 shares of Z = X W_int. No party
+// reconstructs the phase or Z; z_client receives the sum of the three shares (the client's view). Returns false when a
+// sum falls outside |Z| <= K x_max L (a failed or corrupted decryption).
+[[nodiscard]] bool cmlwe_decrypt_3pc(const cmlwe_key & key, const cmlwe_ct & ct, const tern_weight & w, const std::vector<std::vector<uint8_t>> & y,
+                       const digest & mask_seed, cmlwe_shares & sh, std::vector<int64_t> & z_client, cmlwe_dec_timing & tm,
+                       const int8_t * w_i8 = nullptr);
 // y: per plane, T x N residues of B W (miner output). z: T x N exact X W_int.
 void cmlwe_decrypt(const cmlwe_key & key, const cmlwe_ct & ct, const tern_weight & w, const std::vector<std::vector<uint8_t>> & y, std::vector<int64_t> & z, cmlwe_dec_timing & tm, const int8_t * w_i8 = nullptr);
 

@@ -1,9 +1,14 @@
 // Dark-PoUW miner benchmark on real PTQ1_0 weights from a GGUF file.
-// Compares the fused miner (CPU NEON, Metal) against stock ggml PTQ1_0 GEMMs and the stacked-H cheater.
+// Compares the fused miner (CPU, Metal or Vulkan) against stock ggml PTQ1_0 GEMMs and the stacked-H cheater.
 #include "dark-pouw.h"
+#ifdef DPW_HAVE_GPU
+#include "dark-pouw-gpu.h"
+#endif
 #ifdef DPW_HAVE_METAL
-#include "dark-pouw-metal.h"
 #include "ggml-metal.h"
+#endif
+#ifdef DPW_HAVE_VULKAN
+#include "ggml-vulkan.h"
 #endif
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
@@ -124,6 +129,7 @@ int main(int argc, char ** argv) {
     std::vector<int64_t> Ts = {16, 64, 512, 2048};
     int L = 127, threads = 0, planes_measured = 1, reps = 3;
     bool cpu = true, gpu = true, cpu_nohash = true;
+    int64_t pad = SUB; // job rows = T rounded up to pad (16: sub-tile edge; 128: full row tile)
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&] { return argv[++i]; };
@@ -135,24 +141,31 @@ int main(int argc, char ** argv) {
         else if (a == "--planes") planes_measured = atoi(next());
         else if (a == "--reps") reps = atoi(next());
         else if (a == "--no-cpu") cpu = false;
+        else if (a == "--pad") pad = atoi(next());
         else if (a == "--no-gpu") gpu = false;
         else if (a == "--no-cpu-nohash") cpu_nohash = false;
         else if (a == "-o") out_json = next();
         else { fprintf(stderr, "unknown arg %s\n", a.c_str()); return 2; }
     }
     if (model.empty()) {
-        fprintf(stderr, "usage: %s -m model.gguf [--tensors a,b] [-T 16,64] [-L 127] [-t threads] [--planes n] [--no-cpu] [--no-gpu] [-o out.json]\n", argv[0]);
+        fprintf(stderr, "usage: %s -m model.gguf [--tensors a,b] [-T 16,64] [-L 127] [-t threads] [--planes n] [--pad 16|128] [--no-cpu] [--no-gpu] [-o out.json]\n", argv[0]);
         return 2;
     }
     if (threads > 0) set_threads(threads);
 
-    std::string gpu_err = "built without Metal";
-#ifdef DPW_HAVE_METAL
+    std::string gpu_err = "built without a GPU miner";
+#ifdef DPW_HAVE_GPU
     gpu_ctx * g = gpu ? gpu_init(gpu_err) : nullptr;
-    ggml_backend_t be_metal = gpu ? ggml_backend_metal_init() : nullptr;
+#if defined(DPW_HAVE_METAL)
+    ggml_backend_t be_gpu = gpu ? ggml_backend_metal_init() : nullptr;
+#elif defined(DPW_HAVE_VULKAN)
+    ggml_backend_t be_gpu = gpu ? ggml_backend_vk_init(0) : nullptr; // stock ggml GPU backend for the bare GEMM column
+#else
+    ggml_backend_t be_gpu = nullptr;
+#endif
 #else
     void * g = nullptr;
-    ggml_backend_t be_metal = nullptr;
+    ggml_backend_t be_gpu = nullptr;
 #endif
     ggml_backend_t be_cpu = ggml_backend_cpu_init();
     ggml_backend_cpu_set_n_threads(be_cpu, n_threads());
@@ -160,12 +173,12 @@ int main(int argc, char ** argv) {
 
     std::ostringstream js;
     js << "{\n  \"tool\": \"llama-dark-pouw-bench\",\n  \"threads\": " << n_threads() << ",\n  \"L\": " << L << ",\n";
-#ifdef DPW_HAVE_METAL
+#ifdef DPW_HAVE_GPU
     js << "  \"gpu\": \"" << (g ? gpu_desc(g) : "unavailable: " + gpu_err) << "\",\n";
 #else
     js << "  \"gpu\": \"unavailable: " << gpu_err << "\",\n";
 #endif
-    js << "  \"stock_metal_backend\": " << (be_metal ? "true" : "false") << ",\n  \"runs\": [\n";
+    js << "  \"stock_gpu_backend\": " << (be_gpu ? "true" : "false") << ",\n  \"runs\": [\n";
     bool first = true;
 
     for (const auto & name : names) {
@@ -181,11 +194,11 @@ int main(int argc, char ** argv) {
         const double t_wleaves = now_ms() - t0;
         printf("\n%s  K=%lld N=%lld  L=%d -> %d planes (Q=%llu, delta=%llu)  weight leaves %.0f ms (cached per weight)\n", name.c_str(), (long long) K,
                (long long) N, L, cp.n_planes, (unsigned long long) cp.q, (unsigned long long) cp.delta, t_wleaves);
-#ifdef DPW_HAVE_METAL
+#ifdef DPW_HAVE_GPU
         gpu_weight * gw = g ? gpu_weight_upload(g, lw.w) : nullptr;
 #endif
         for (const int64_t T : Ts) {
-            const int64_t M = (T + R - 1) / R * R;
+            const int64_t M = (T + pad - 1) / pad * pad;
             const int np = std::min(planes_measured, cp.n_planes);
             std::mt19937_64 rng(1234 + T);
             job jb;
@@ -208,7 +221,8 @@ int main(int argc, char ** argv) {
             const double wbytes = (double) N * (K / R) * PTQ1_BLOCK_BYTES;
 
             double s_prep = 0, s_cpu = 0, s_cpu_nh = 0, s_gpu = 0, s_gpu_nh = 0, s_gpu_wall = 0, s_den = 0;
-            double s_cheat_cpu = 0, s_cheat_gpu = 0;
+            double s_cheat_cpu = 0, s_cheat_gpu = 0, s_den_rank = 0, s_den_rows = 0;
+            bool denoise_paths_agree = false, cheat_gpu_ran = false;
             bool gpu_match = true, cheat_match = true;
             int gpu_planes = 0;
             mine_stats st0;
@@ -233,7 +247,7 @@ int main(int argc, char ** argv) {
                         s_cpu_nh += now_ms() - t0;
                     }
                 }
-#ifdef DPW_HAVE_METAL
+#ifdef DPW_HAVE_GPU
                 if (g) {
                     std::vector<uint8_t> c_gpu;
                     mine_stats st_gpu;
@@ -280,6 +294,17 @@ int main(int argc, char ** argv) {
                 denoise_plane(jb, t, pp, c_cpu, T, c);
                 s_den += now_ms() - t0;
                 if (t == 0) {
+                    // both denoise paths compute A W mod p exactly: they must agree byte for byte
+                    std::vector<uint8_t> c_rank, c_rows;
+                    t0 = now_ms();
+                    denoise_plane(jb, t, pp, c_cpu, T, c_rank, denoise_path::rank);
+                    s_den_rank = now_ms() - t0;
+                    t0 = now_ms();
+                    denoise_plane(jb, t, pp, c_cpu, T, c_rows, denoise_path::rows);
+                    s_den_rows = now_ms() - t0;
+                    denoise_paths_agree = c_rank == c_rows && c_rank == c;
+                }
+                if (t == 0) {
                     st0 = st_cpu;
                     tile_proof pf = prove_tile(jb, h, t, st_cpu);
                     proof_ok = verify_tile(h, M, K, N, cp.n_planes, pf, st_cpu.best + 1);
@@ -294,36 +319,39 @@ int main(int argc, char ** argv) {
                         cz = mine_cheater_cpu(M, K, N, h, t, hs, nzc, target);
                         s_cheat_cpu = now_ms() - t0;
                     }
-#ifdef DPW_HAVE_METAL
+#ifdef DPW_HAVE_GPU
                     if (g) {
                         std::vector<uint8_t> c3;
                         mine_stats s3;
                         gpu_run run;
                         std::string err;
                         double best_ms = 1e30;
-                        for (int r = 0; r < reps; ++r) {
-                            gpu_mine_plane(g, nullptr, M, K, N, t, h, nullptr, hs.data(), nzc.fr.data(), target, GPU_HASH | GPU_NOWEIGHT, 0, c3, s3, nullptr, run, err);
+                        bool ran = true;
+                        for (int r = 0; r < reps && ran; ++r) {
+                            ran = gpu_mine_plane(g, nullptr, M, K, N, t, h, nullptr, hs.data(), nzc.fr.data(), target, GPU_HASH | GPU_NOWEIGHT, 0, c3, s3, nullptr, run, err);
                             best_ms = std::min(best_ms, run.gpu_ms);
                         }
-                        s_cheat_gpu = best_ms;
-                        if (cpu) cheat_match = s3.best == cz.best && s3.winners == cz.winners;
+                        cheat_gpu_ran = ran;
+                        s_cheat_gpu = ran ? best_ms : 0.0;
+                        if (cpu && ran) cheat_match = s3.best == cz.best && s3.winners == cz.winners;
                     }
 #endif
                 }
             }
             const double bare_cpu = bare_gemm_ms(be_cpu, lw, T, reps);
-            const double bare_metal = be_metal ? bare_gemm_ms(be_metal, lw, T, reps) : 0.0;
+            const double bare_gpu = be_gpu ? bare_gemm_ms(be_gpu, lw, T, reps) : 0.0;
 
             auto tops = [&](double ops, double ms) { return ms > 0 ? ops / (ms * 1e9) : 0.0; };
             printf("  T=%5lld M=%5lld | commit %.1f ms | per plane: prep %.1f  cpu mine %.1f (nohash %.1f)  gpu mine %s  denoise %.1f ms | bare ggml cpu %.2f ms%s\n",
                    (long long) T, (long long) M, t_commit, s_prep / np, cpu ? s_cpu / np : 0.0, s_cpu_nh,
                    gpu_planes ? (std::to_string(s_gpu / gpu_planes) + " (nohash " + std::to_string(s_gpu_nh) + ")" + (gpu_match ? " MATCH" : " MISMATCH")).c_str() : "n/a",
-                   s_den / np, bare_cpu, be_metal ? (", metal " + std::to_string(bare_metal) + " ms").c_str() : "");
+                   s_den / np, bare_cpu, be_gpu ? (", stock gpu " + std::to_string(bare_gpu) + " ms").c_str() : "");
             if (cpu) {
                 printf("           cpu kernel %.2f TOPS (int8 MACs x2), hash overhead %.0f%%, cheater %.1f ms -> honest/cheater mine %.2fx\n",
                        tops(2 * kernel_macs, s_cpu / np), s_cpu_nh > 0 ? 100.0 * (s_cpu / np - s_cpu_nh) / s_cpu_nh : 0.0, s_cheat_cpu,
                        s_cheat_cpu > 0 ? (s_cpu / np) / s_cheat_cpu : 0.0);
             }
+            printf("           denoise rank-2R path %.1f ms, n_out-row path %.1f ms, %s\n", s_den_rank, s_den_rows, denoise_paths_agree ? "identical" : "DIFFER");
             printf("           best ticket %llu at (%u,%u,%u,%u,%u) winners %llu / %llu sub-tiles; proof %zu B %s\n", (unsigned long long) st0.best, st0.bi,
                    st0.bl, st0.bj, st0.su, st0.sv, (unsigned long long) st0.winners, (unsigned long long) st0.subtiles, proof_bytes, proof_ok ? "verifies" : "FAILS");
 
@@ -334,22 +362,23 @@ int main(int argc, char ** argv) {
                << ", \"prep_per_plane\": " << s_prep / np << ", \"cpu_mine_per_plane\": " << (cpu ? s_cpu / np : 0.0) << ", \"cpu_mine_nohash\": " << s_cpu_nh
                << ", \"gpu_mine_per_plane\": " << (gpu_planes ? s_gpu / gpu_planes : 0.0) << ", \"gpu_mine_wall_per_plane\": " << (gpu_planes ? s_gpu_wall / gpu_planes : 0.0)
                << ", \"gpu_mine_nohash\": " << s_gpu_nh << ", \"denoise_per_plane\": " << s_den / np << ", \"cheater_cpu\": " << s_cheat_cpu
-               << ", \"cheater_gpu\": " << s_cheat_gpu << ", \"bare_ggml_cpu\": " << bare_cpu << ", \"bare_ggml_metal\": " << bare_metal << "}"
+               << ", \"cheater_gpu\": " << s_cheat_gpu << ", \"bare_ggml_cpu\": " << bare_cpu << ", \"bare_ggml_gpu\": " << bare_gpu << "}"
                << ",\n     \"cpu_kernel_tops\": " << (cpu ? tops(2 * kernel_macs, s_cpu / np) : 0.0) << ", \"gpu_kernel_tops\": " << (gpu_planes ? tops(2 * kernel_macs, s_gpu / gpu_planes) : 0.0)
-               << ", \"bare_cpu_useful_tops\": " << tops(useful_ops, bare_cpu) << ", \"bare_metal_useful_tops\": " << tops(useful_ops, bare_metal)
-               << ", \"gpu_weight_gbps\": " << (gpu_planes ? (wbytes * (double) (M / R)) / (s_gpu / gpu_planes * 1e6) : 0.0)
+               << ", \"bare_cpu_useful_tops\": " << tops(useful_ops, bare_cpu) << ", \"bare_gpu_useful_tops\": " << tops(useful_ops, bare_gpu)
+               << ", \"gpu_weight_gbps\": " << (gpu_planes ? (wbytes * (double) row_tiles(M)) / (s_gpu / gpu_planes * 1e6) : 0.0)
                << ",\n     \"cpu_hash_overhead_pct\": " << (s_cpu_nh > 0 ? 100.0 * (s_cpu / np - s_cpu_nh) / s_cpu_nh : 0.0)
                << ", \"gpu_hash_overhead_pct\": " << (s_gpu_nh > 0 ? 100.0 * (s_gpu / gpu_planes - s_gpu_nh) / s_gpu_nh : 0.0)
                << ", \"cheater_ratio_cpu\": " << (s_cheat_cpu > 0 ? (s_cpu / np) / s_cheat_cpu : 0.0)
                << ", \"cheater_ratio_gpu\": " << (s_cheat_gpu > 0 && gpu_planes ? (s_gpu / gpu_planes) / s_cheat_gpu : 0.0)
                << ",\n     \"gpu_bit_exact_vs_cpu\": " << (gpu_planes && cpu ? (gpu_match ? "true" : "false") : "null")
-               << ", \"gpu_cheater_matches_cpu\": " << (gpu_planes && cpu ? (cheat_match ? "true" : "false") : "null")
+               << ", \"gpu_cheater_matches_cpu\": " << (gpu_planes && cpu && cheat_gpu_ran ? (cheat_match ? "true" : "false") : "null")
+               << ", \"denoise_rank_ms\": " << s_den_rank << ", \"denoise_rows_ms\": " << s_den_rows << ", \"denoise_paths_agree\": " << (denoise_paths_agree ? "true" : "false")
                << ", \"best_ticket\": " << st0.best << ", \"winners\": " << st0.winners << ", \"subtiles\": " << st0.subtiles
                << ", \"proof_bytes\": " << proof_bytes << ", \"proof_verifies\": " << (proof_ok ? "true" : "false") << "}";
             first = false;
             fflush(stdout);
         }
-#ifdef DPW_HAVE_METAL
+#ifdef DPW_HAVE_GPU
         if (gw) gpu_weight_free(gw);
 #endif
     }

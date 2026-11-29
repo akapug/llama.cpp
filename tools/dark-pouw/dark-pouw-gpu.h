@@ -1,4 +1,5 @@
-// Metal host driver for the dpw_mine kernel (dark-pouw.metal)
+// GPU host driver for the dpw_mine kernel: Metal (dark-pouw-metal.mm, dark-pouw.metal) or Vulkan
+// (dark-pouw-vulkan.cpp, dpw_mine.comp). One backend is compiled in; DPW_HAVE_GPU is set when one is.
 #pragma once
 
 #include "dark-pouw.h"
@@ -11,10 +12,13 @@ namespace dpw {
 struct gpu_ctx;
 struct gpu_weight;
 
-// nullptr when Metal or the kernel library is not available; err says why
+// nullptr when the GPU or the kernel is not available; err says why
 gpu_ctx * gpu_init(std::string & err);
 void gpu_free(gpu_ctx * ctx);
 std::string gpu_desc(const gpu_ctx * ctx);
+// Job row counts the kernel accepts are multiples of this: R for the Metal kernel (full row tiles only), SUB for the
+// Vulkan kernel (short last row tile, TM = 16 / 32 / 64 variants).
+int gpu_row_multiple(const gpu_ctx * ctx);
 
 gpu_weight * gpu_weight_upload(gpu_ctx * ctx, const tern_weight & w);
 void gpu_weight_free(gpu_weight * gw);

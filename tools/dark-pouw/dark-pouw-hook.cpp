@@ -1,6 +1,6 @@
 // Dark-PoUW mul_mat hook for libllama (LLAMA_MUL_MAT_HOOK_LIB=libdark-pouw-hook.dylib).
 // Each routed PTQ1_0 matmul: int8 row quantization -> 3-custodian Compact-MLWE encryption -> commitment + header ->
-// fused mining of every prime plane (Metal when available, else CPU) -> denoise -> custodian partial decryption ->
+// fused mining of every prime plane (Metal or Vulkan when available, else CPU) -> denoise -> custodian partial decryption ->
 // CRT + rounding -> optional Freivalds settlement -> rescale to f32.
 //
 // Environment:
@@ -8,11 +8,19 @@
 //   DPW_L=127              integer group-scale levels         DPW_D_LWE=0         LWE dimension (0: min_secure_d_lwe
 //                                                                                    per plane count; a smaller value aborts)
 //   DPW_SETTLE=n           Freivalds every n-th call (0 off)   DPW_CHECK=n         compare with f32 every n-th call
-//   DPW_GPU=0|1            use the Metal miner if it loads     DPW_STATS=path      JSON written at exit
+//   DPW_GPU=0|1            use the GPU miner if it loads       DPW_STATS=path      JSON written at exit
 //   DPW_SEED=n             fixed seeds (benchmark only)        DPW_TARGET_BITS=20  ticket target 2^(64-bits)
+//   DPW_PAD=16|128         job rows = T rounded up to 16 (default) or to 128
+//   DPW_COMBINE=3pc|client final combine: rotating-dealer joint rounding into custodian F_p61 shares (default), or
+//                          the client subtracts the three partials and rounds (single-party view of the phase)
 #include "dark-pouw.h"
-#ifdef DPW_HAVE_METAL
-#include "dark-pouw-metal.h"
+#ifdef DPW_HAVE_GPU
+#include "dark-pouw-gpu.h"
+#if defined(DPW_HAVE_METAL)
+#define DPW_GPU_NAME "metal"
+#else
+#define DPW_GPU_NAME "vulkan"
+#endif
 #endif
 #include "ggml.h"
 #include "llama.h"
@@ -39,7 +47,7 @@ struct weight_entry {
     cipher_params cp{};
     std::vector<digest> leaves;
     double setup_ms = 0;
-#ifdef DPW_HAVE_METAL
+#ifdef DPW_HAVE_GPU
     gpu_weight * gw = nullptr;
 #endif
 };
@@ -63,8 +71,8 @@ struct state {
     bool all_layers = true;
     std::set<int> layers;
     bool head = true;
-    int L = 127, d_lwe = 0, settle_every = 0, check_every = 0, target_bits = 20;
-    bool use_gpu = true, fixed_seed = false;
+    int L = 127, d_lwe = 0, settle_every = 0, check_every = 0, target_bits = 20, pad = SUB;
+    bool use_gpu = true, fixed_seed = false, combine_3pc = true;
     uint64_t seed = 0;
     std::string stats_path = "dark_pouw_stats.json";
 
@@ -79,11 +87,13 @@ struct state {
     std::map<int64_t, bucket> by_t;
     std::map<std::string, bucket> by_kind;
     std::string backend = "cpu";
-#ifdef DPW_HAVE_METAL
+#ifdef DPW_HAVE_GPU
     gpu_ctx * g = nullptr;
 #endif
     bool gpu_checked = false;
     bool gpu_ok = true;
+    std::set<int64_t> gpu_checked_m; // job row counts whose first plane was compared with the CPU miner
+    double gpu_kernel_ms = 0;
 };
 
 state * S = nullptr;
@@ -148,7 +158,7 @@ weight_entry & get_weight(const ggml_tensor * w) {
             e.w.row_scale[r] = ptq1_0_scale(e.w.blocks + (size_t) r * (e.w.k / R) * PTQ1_BLOCK_BYTES);
         }
     }
-    e.cp = choose_params(e.w.k, S->L);
+    e.cp = S->combine_3pc ? choose_params_3pc(e.w.k, S->L) : choose_params(e.w.k, S->L);
     if (S->d_lwe > 0) {
         const std::string why = cmlwe_d_lwe_refusal(S->d_lwe, e.cp.n_planes);
         if (!why.empty()) {
@@ -156,7 +166,7 @@ weight_entry & get_weight(const ggml_tensor * w) {
         }
     }
     e.leaves = weight_leaves(e.w, e.cp.n_planes);
-#ifdef DPW_HAVE_METAL
+#ifdef DPW_HAVE_GPU
     if (S->g) {
         e.gw = gpu_weight_upload(S->g, e.w);
     }
@@ -216,7 +226,9 @@ void compute(ggml_tensor * dst, const ggml_tensor * wt, const ggml_tensor * xt, 
 
     // 3. miner: commitment over the ciphertext planes and the weight planes, header
     t0 = now_ms();
-    const int64_t M = (T + R - 1) / R * R;
+    // Job rows: T rounded up to the sub-tile edge (DPW_PAD=16, default) or to the full row tile (DPW_PAD=128, the
+    // earlier behaviour in which a T = 1 step costs as much as T = 128).
+    const int64_t M = (T + S->pad - 1) / S->pad * S->pad;
     job jb;
     jb.m = M; jb.k = K; jb.n = N; jb.n_planes = cp.n_planes; jb.w = &w; jb.w_i8 = w_i8.data();
     jb.a.assign(cp.n_planes, std::vector<uint8_t>());
@@ -243,33 +255,36 @@ void compute(ggml_tensor * dst, const ggml_tensor * wt, const ggml_tensor * xt, 
         std::vector<uint8_t> c_prime;
         mine_stats st;
         bool done = false;
-#ifdef DPW_HAVE_METAL
-        if (S->g && S->gpu_ok) {
+#ifdef DPW_HAVE_GPU
+        if (S->g) {
             gpu_run run;
             std::string err;
             std::vector<mine_stats> tiles_gpu;
             done = gpu_mine_plane(S->g, we.gw, M, K, N, t, h, pp.a1.data(), pp.pl.data(), pp.nz.fr.data(), target, GPU_HASH, T, c_prime, st, &tiles_gpu, run, err);
-            if (done && !S->gpu_checked) {
-                // first call: the GPU transcript must equal the CPU reference bit for bit
+            if (!done) {
+                GGML_ABORT("dark-pouw: GPU miner failed on %s (M=%lld): %s (DPW_GPU=0 runs the CPU miner)", wt->name, (long long) M, err.c_str());
+            }
+            S->gpu_kernel_ms += run.gpu_ms;
+            if (S->gpu_checked_m.insert(M).second) {
+                // first plane at each job row count (each selects a kernel row-tile variant): the GPU transcript must
+                // equal the CPU reference bit for bit, C' and every tile's best ticket, its coordinates and the winners
                 std::vector<uint8_t> c_cpu;
                 mine_stats st_cpu;
                 std::vector<mine_stats> tiles_cpu;
                 mine_plane_cpu(jb, h, t, pp, target, transcript::product_tile, true, T, c_cpu, st_cpu, &tiles_cpu);
                 bool same = c_cpu == c_prime && tiles_cpu.size() == tiles_gpu.size();
                 for (size_t q = 0; same && q < tiles_cpu.size(); ++q) {
-                    same = tiles_cpu[q].best == tiles_gpu[q].best && tiles_cpu[q].winners == tiles_gpu[q].winners;
+                    const mine_stats & x = tiles_cpu[q];
+                    const mine_stats & y = tiles_gpu[q];
+                    same = x.best == y.best && x.winners == y.winners && x.subtiles == y.subtiles &&
+                           (x.best == UINT64_MAX || (x.bi == y.bi && x.bl == y.bl && x.bj == y.bj && x.su == y.su && x.sv == y.sv));
                 }
                 S->gpu_checked = true;
-                S->gpu_ok = same;
-                fprintf(stderr, "dark-pouw: Metal miner %s the CPU reference\n", same ? "matches" : "DOES NOT MATCH; using CPU");
                 if (!same) {
-                    c_prime = c_cpu;
-                    st = st_cpu;
+                    S->gpu_ok = false;
+                    GGML_ABORT("dark-pouw: GPU transcript differs from the CPU reference on %s (M=%lld, plane %d)", wt->name, (long long) M, t);
                 }
-            }
-            if (!done) {
-                fprintf(stderr, "dark-pouw: Metal miner failed (%s); using CPU\n", err.c_str());
-                S->gpu_ok = false;
+                fprintf(stderr, "dark-pouw: GPU miner matches the CPU reference at M=%lld (%s, plane %d)\n", (long long) M, wt->name, t);
             }
         }
 #endif
@@ -297,7 +312,15 @@ void compute(ggml_tensor * dst, const ggml_tensor * wt, const ggml_tensor * xt, 
     // 5. custodians decrypt the active rows
     std::vector<int64_t> z;
     cmlwe_dec_timing dt;
-    cmlwe_decrypt(key, ct, w, yp, z, dt, w_i8.data());
+    if (S->combine_3pc) {
+        // custodians end with F_p61 shares of Z = X W_int; the client sums them (the rest of the forward is cleartext)
+        cmlwe_shares sh;
+        if (!cmlwe_decrypt_3pc(key, ct, w, yp, draw("cmlwe/dec-mask", call), sh, z, dt, w_i8.data())) {
+            GGML_ABORT("dark-pouw: 3-party combine of %s (call %llu) left the message window", wt->name, (unsigned long long) call);
+        }
+    } else {
+        cmlwe_decrypt(key, ct, w, yp, z, dt, w_i8.data());
+    }
     ms.custodian = dt.custodian_ms;
     ms.combine = dt.combine_ms;
 
@@ -372,7 +395,9 @@ void write_stats() {
     }
     std::ostringstream js;
     js << "{\n  \"backend\": \"" << backend << "\",\n  \"L\": " << S->L << ", \"d_lwe_override\": " << S->d_lwe << ", \"route_head\": " << (S->head ? "true" : "false")
-       << ", \"threads\": " << n_threads() << ",\n  \"calls\": " << S->calls << ", \"rekeys\": " << S->rekeys << ", \"weights_prepared\": " << S->weights.size()
+       << ", \"threads\": " << n_threads() << ", \"pad\": " << S->pad << ", \"combine\": \"" << (S->combine_3pc ? "3pc" : "client") << "\""
+       << ", \"gpu_checked_vs_cpu\": " << (S->gpu_checked ? "true" : "false") << ", \"gpu_matches_cpu\": " << (S->gpu_checked && S->gpu_ok ? "true" : "false")
+       << ", \"gpu_checked_row_counts\": " << S->gpu_checked_m.size() << ", \"gpu_kernel_ms_total\": " << S->gpu_kernel_ms << ",\n  \"calls\": " << S->calls << ", \"rekeys\": " << S->rekeys << ", \"weights_prepared\": " << S->weights.size()
        << ", \"weight_setup_ms_total\": " << S->setup_ms << ",\n  \"settlements\": " << S->settles << ", \"settlement_failures\": " << S->settle_fail
        << ", \"checks\": " << S->checks << ", \"rel_err_mean\": " << (S->checks ? S->check_err_sum / S->checks : 0.0) << ", \"rel_err_max\": " << S->check_err_max
        << ",\n  \"best_ticket\": " << S->best << ", \"best_at\": \"" << S->best_where << "\", \"winners\": " << S->winners << ",\n  \"by_tokens\": {";
@@ -386,7 +411,15 @@ void write_stats() {
     js << "\n  },\n  \"keys_by_k\": {";
     first = true;
     for (const auto & kv : S->keys) {
-        js << (first ? "\n" : ",\n") << "    \"" << kv.first << "\": {\"n_planes\": " << kv.second.cp.n_planes << ", \"d_lwe\": " << kv.second.d << "}";
+        // core-SVP bits against one corrupt custodian at the table dimension (dark-pouw.h, CMLWE_D_LWE_BY_PLANES)
+        static const double CLASSICAL[10] = {0, 0, 0, 0, 183.6, 139.7, 149.5, 157.0, 162.9, 167.9};
+        static const double QUANTUM[10] = {0, 0, 0, 0, 164.7, 125.9, 134.8, 141.6, 147.0, 151.6};
+        const int np = kv.second.cp.n_planes;
+        const bool at_table = np >= 4 && kv.second.d == min_secure_d_lwe(np);
+        js << (first ? "\n" : ",\n") << "    \"" << kv.first << "\": {\"n_planes\": " << np << ", \"log2_q\": " << std::log2((double) kv.second.cp.q)
+           << ", \"delta\": " << kv.second.cp.delta << ", \"d_lwe\": " << kv.second.d << ", \"d_lwe_table\": " << min_secure_d_lwe(np)
+           << ", \"core_svp_classical_bits_at_table_d\": " << (at_table ? std::to_string(CLASSICAL[np]) : "null")
+           << ", \"core_svp_quantum_bits_at_table_d\": " << (at_table ? std::to_string(QUANTUM[np]) : "null") << "}";
         first = false;
     }
     js << "\n  },\n  \"by_tensor_kind\": {";
@@ -439,6 +472,19 @@ extern "C" __attribute__((visibility("default"))) const llama_mul_mat_hook_i * l
         S->settle_every = env_int("DPW_SETTLE", 0);
         S->check_every = env_int("DPW_CHECK", 0);
         S->target_bits = env_int("DPW_TARGET_BITS", 20);
+        S->pad = env_int("DPW_PAD", SUB);
+        if (const char * v = getenv("DPW_COMBINE")) {
+            if (strcmp(v, "3pc") == 0) {
+                S->combine_3pc = true;
+            } else if (strcmp(v, "client") == 0) {
+                S->combine_3pc = false;
+            } else {
+                GGML_ABORT("dark-pouw: DPW_COMBINE=%s must be 3pc or client", v);
+            }
+        }
+        if (S->pad != SUB && S->pad != R) {
+            GGML_ABORT("dark-pouw: DPW_PAD=%d must be %d or %d", S->pad, SUB, R);
+        }
         S->use_gpu = env_int("DPW_GPU", 1) != 0;
         if (const char * v = getenv("DPW_SEED")) {
             S->fixed_seed = true;
@@ -446,19 +492,28 @@ extern "C" __attribute__((visibility("default"))) const llama_mul_mat_hook_i * l
         }
         if (const char * v = getenv("DPW_STATS")) S->stats_path = v;
         if (const char * v = getenv("DPW_THREADS")) set_threads(atoi(v));
-#ifdef DPW_HAVE_METAL
+#ifdef DPW_HAVE_GPU
         if (S->use_gpu) {
             std::string err;
             S->g = gpu_init(err);
             if (S->g) {
-                S->backend = "metal: " + gpu_desc(S->g);
+                S->backend = std::string(DPW_GPU_NAME) + ": " + gpu_desc(S->g);
             } else {
-                S->backend = "cpu (metal unavailable: " + err.substr(0, 160) + ")";
+                S->backend = std::string("cpu (") + DPW_GPU_NAME + " unavailable: " + err.substr(0, 160) + ")";
             }
         }
 #endif
-        fprintf(stderr, "dark-pouw: miner backend %s, L=%d, d_lwe=%s, threads %d\n", S->backend.c_str(), S->L,
-                S->d_lwe > 0 ? std::to_string(S->d_lwe).c_str() : "per plane count", n_threads());
+#ifdef DPW_HAVE_GPU
+        if (S->g && S->pad % gpu_row_multiple(S->g) != 0) {
+            if (getenv("DPW_PAD")) {
+                GGML_ABORT("dark-pouw: DPW_PAD=%d but the %s kernel needs job rows in multiples of %d", S->pad, DPW_GPU_NAME, gpu_row_multiple(S->g));
+            }
+            S->pad = gpu_row_multiple(S->g);
+            fprintf(stderr, "dark-pouw: %s kernel mines full row tiles only; job rows padded to %d\n", DPW_GPU_NAME, S->pad);
+        }
+#endif
+        fprintf(stderr, "dark-pouw: miner backend %s, L=%d, d_lwe=%s, pad %d, combine %s, threads %d\n", S->backend.c_str(), S->L,
+                S->d_lwe > 0 ? std::to_string(S->d_lwe).c_str() : "per plane count", S->pad, S->combine_3pc ? "3pc" : "client", n_threads());
         atexit(write_stats);
     }
     g_hook.want = want;

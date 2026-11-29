@@ -4,6 +4,7 @@
 #include "ggml.h"
 
 #include <cstdio>
+#include <cmath>
 #include <random>
 
 using namespace dpw;
@@ -119,10 +120,124 @@ static void round_trip(int64_t K, int expect_planes) {
     check(!settle_bad, "Freivalds rejects a 1-entry forgery");
 }
 
+// Joint rounding window: entries phase = Delta m + e with |e| < Delta / 4 round to m exactly. Above +Delta / 4 the
+// masked low-part opening fails with a probability that grows to 1 at 3 Delta / 4 (about half the entries at
+// Delta / 2 - 1), so Delta > 4 e_max K L, which keeps |e W| < Delta / 4 for every input, is load-bearing.
+static void joint_round_window() {
+    const uint64_t q = 251ull * 241 * 239 * 233 * 229 * 227 * 223; // 7 planes
+    const uint32_t db = 22;
+    const uint64_t m_bias = 1000000;
+    const joint_round jr(q, db, m_bias);
+    const int64_t delta = (int64_t) jr.delta();
+    digest seed{};
+    seed[3] = 0x77;
+    std::mt19937_64 rng(11);
+    auto run = [&](int64_t e_abs, int n_entries) {
+        int wrong = 0;
+        for (int blk = 0; blk * 64 < n_entries; ++blk) {
+            field_stream stq, stp;
+            joint_round_streams(seed, (uint64_t) blk, stq, stp);
+            for (int i = blk * 64; i < std::min(n_entries, blk * 64 + 64); ++i) {
+                const int64_t m = (int64_t) (rng() % (2 * m_bias)) - (int64_t) m_bias;
+                const int64_t e = (i & 1) ? e_abs : -e_abs;
+                const __int128 phase = (__int128) delta * m + e + (__int128) jr.offset();
+                const uint64_t ph = (uint64_t) (((phase % (__int128) q) + q) % q);
+                const uint64_t u1 = rng() % q, u2 = rng() % q;
+                const uint64_t u0 = (uint64_t) (((__int128) ph - u1 - u2 + 2 * (__int128) q) % q);
+                const uint64_t u[3] = {u0, u1, u2};
+                const auto o = jr.round_entry((size_t) i, u, stq, stp);
+                const unsigned __int128 sum = ((unsigned __int128) o[0] + o[1] + o[2]) % P61_PRIME;
+                const int64_t got = sum > P61_PRIME / 2 ? (int64_t) sum - (int64_t) P61_PRIME : (int64_t) sum;
+                wrong += got != m;
+            }
+        }
+        return wrong;
+    };
+    const int ok_wrong = run(delta / 4 - 1, 4096);
+    const int bad_wrong = run(delta / 2 - 1, 4096);
+    printf("  |e| = Delta/4 - 1: %d wrong of 4096; |e| = Delta/2 - 1: %d wrong of 4096\n", ok_wrong, bad_wrong);
+    check(ok_wrong == 0, "joint rounding exact for |e| < Delta / 4");
+    check(bad_wrong > 512, "#tooth: joint rounding fails on many entries at |e| = Delta / 2 - 1, inside the single-party rounding window");
+    check(!joint_round::refusal(q, 50, 1).empty() && !joint_round::refusal(q - 1, 22, 1).empty() && !joint_round::refusal(q, 22, q / 4).empty(),
+          "joint_round refuses delta_bits > 40, even Q and an empty message window");
+}
+
+// Full 3-party path: enc -> mine (16-row job) -> custodian partials -> CRT shares -> joint rounding -> F_p61 shares of Z.
+static void round_trip_3pc(int64_t K) {
+    const int64_t T = 3, N = 256;
+    std::mt19937_64 rng(77 + K);
+    std::vector<float> wf((size_t) N * K);
+    for (auto & v : wf) v = (float) ((int) (rng() % 3) - 1) * (0.3f + (float) (rng() % 100) / 100.0f);
+    std::vector<uint8_t> blocks((size_t) N * (K / R) * PTQ1_BLOCK_BYTES);
+    ggml_quantize_chunk(GGML_TYPE_PTQ1_0, wf.data(), blocks.data(), 0, N, K, nullptr);
+    tern_weight w;
+    w.n = N; w.k = K; w.blocks = blocks.data();
+    tern_weight_set_scales(w, 127);
+    const cipher_params cp = choose_params_3pc(K, 127);
+    const cipher_params c1 = choose_params(K, 127);
+    const int d = min_secure_d_lwe(cp.n_planes);
+    printf("K=%lld 3-party combine: %d planes, delta=2^%d (single-party rounding: %d planes, delta=2^%d), d_lwe=%d\n", (long long) K, cp.n_planes,
+           (int) std::log2((double) cp.delta), c1.n_planes, (int) std::log2((double) c1.delta), d);
+    check(cp.delta >= 4 * 3ull * (uint64_t) K * 127 && cp.delta == 2 * c1.delta, "3-party delta > 4 e_max K L, twice the single-party delta");
+    cmlwe_key key;
+    digest seed{};
+    seed[0] = 21;
+    check(cmlwe_keygen(key, K, d, cp, seed), "cmlwe_keygen for the 3-party parameters");
+    std::vector<int32_t> x((size_t) T * K);
+    for (auto & v : x) v = (int32_t) (rng() % 255) - 127;
+    digest sa{}, se[3] = {}, sm{};
+    sa[1] = 8; se[0][0] = 9; se[1][0] = 10; se[2][0] = 11; sm[0] = 12;
+    cmlwe_ct ct;
+    if (!cmlwe_encrypt(key, x.data(), T, sa, se, sm, ct)) {
+        check(false, "cmlwe_encrypt");
+        return;
+    }
+    job jb;
+    jb.m = SUB; jb.k = K; jb.n = N; jb.n_planes = cp.n_planes; jb.w = &w;
+    jb.a.assign(cp.n_planes, std::vector<uint8_t>((size_t) SUB * K, 0));
+    for (int t = 0; t < cp.n_planes; ++t) std::copy(ct.b[t].begin(), ct.b[t].end(), jb.a[t].begin());
+    jb.commit();
+    header h;
+    h.root = jb.tree.root();
+    std::vector<std::vector<uint8_t>> y(cp.n_planes);
+    for (int t = 0; t < cp.n_planes; ++t) y[t] = solve_plane_cpu(jb, h, t, UINT64_MAX >> 8, transcript::product_tile, true, T).c;
+    digest ms{};
+    ms[5] = 0x33;
+    cmlwe_shares sh;
+    std::vector<int64_t> z;
+    cmlwe_dec_timing tm;
+    check(cmlwe_decrypt_3pc(key, ct, w, y, ms, sh, z, tm), "3-party combine in the message window");
+    std::vector<int8_t> wi;
+    tern_weight_decode_all(w, wi);
+    int64_t bad = 0, share_eq = 0;
+    for (int64_t t = 0; t < T; ++t) for (int64_t c = 0; c < N; ++c) {
+        int64_t s = 0;
+        for (int64_t q = 0; q < K; ++q) s += (int64_t) x[t * K + q] * wi[c * K + q];
+        const size_t i = (size_t) (t * N + c);
+        bad += s != z[i];
+        for (int p = 0; p < 3; ++p) share_eq += (int64_t) sh.z[p][i] == (s >= 0 ? s : (int64_t) P61_PRIME + s);
+    }
+    printf("  %lld mismatches of %lld; %lld single shares equal to Z (expect ~0)\n", (long long) bad, (long long) (T * N), (long long) share_eq);
+    check(bad == 0, "3-party combine: sum of custodian shares == X W_int");
+    check(share_eq == 0, "no single custodian share equals Z");
+    // a custodian that corrupts one residue of its partial input changes Z, and the client's Freivalds check rejects it
+    ct.g[1][0][5] = (uint8_t) ((ct.g[1][0][5] + 1) % PRIMES[0]);
+    const bool in_window = cmlwe_decrypt_3pc(key, ct, w, y, ms, sh, z, tm);
+    digest ctx{};
+    std::vector<int64_t> xa(x.begin(), x.end());
+    const bool settles = in_window && settle_integer_gemm(xa.data(), T, K, w, z.data(), 127, ctx);
+    printf("  corrupted partial: in window %d, settles %d\n", (int) in_window, (int) settles);
+    check(!settles, "#tooth: a corrupted custodian partial is rejected (window check or Freivalds settlement)");
+}
+
 int main() {
     d_lwe_table();
     round_trip(512, 6);   // d_lwe = 2560
     round_trip(4096, 7);  // d_lwe = 3072
+    joint_round_window();
+    round_trip_3pc(512);
+    round_trip_3pc(5120);
+    round_trip_3pc(17408);
     printf("%s (%d failures)\n", failures ? "FAIL" : "PASS", failures);
     return failures ? 1 : 0;
 }
