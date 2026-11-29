@@ -234,7 +234,8 @@ int main(int argc, char ** argv) {
 
             double s_prep = 0, s_cpu = 0, s_cpu_nh = 0, s_gpu = 0, s_gpu_nh = 0, s_gpu_wall = 0, s_den = 0;
             double s_cheat_cpu = 0, s_cheat_gpu = 0, s_den_rank = 0, s_den_rows = 0, s_noise = 0;
-            bool denoise_paths_agree = false, cheat_gpu_ran = false;
+            bool denoise_paths_agree = false, cheat_gpu_ran = false, wonly_match = false;
+            double s_wonly = 0;
             bool gpu_match = true, cheat_match = true;
             int gpu_planes = 0;
             mine_stats st0;
@@ -320,6 +321,33 @@ int main(int argc, char ** argv) {
                         denoise_planes_rows(jb, std::vector<plane_prep>{pp}, std::vector<std::vector<uint8_t>>{c_cpu}, T, c_fused);
                     }
                     denoise_paths_agree = c_rank == c_rows && c_rank == c && (!jb.w_i8 || c_fused[0] == c_rows);
+#ifdef DPW_HAVE_GPU
+                    if (g && gpu_async(g)) {
+                        // the miner's (A' - A) W on the GPU (W-only product) against the CPU int8 GEMM
+                        const int64_t md = (T + SUB - 1) / SUB * SUB;
+                        std::vector<uint8_t> dbuf((size_t) md * K, 0), dwg;
+                        denoise_d_rows(jb, pp, t, T, dbuf.data());
+                        mine_stats su;
+                        gpu_run run;
+                        std::string err;
+                        double best_ms = 1e30;
+                        for (int r = 0; r < reps; ++r) {
+                            if (!gpu_mine_plane_begin(g, 0, gw, md, K, N, t, h, dbuf.data(), dbuf.data(), pp.nz.fr.data(), 0, GPU_WONLY, T, err) ||
+                                !gpu_mine_plane_end(g, 0, dwg, su, nullptr, run, err)) {
+                                fprintf(stderr, "gpu W-only: %s\n", err.c_str());
+                                return 1;
+                            }
+                            best_ms = std::min(best_ms, run.gpu_ms);
+                        }
+                        std::vector<int8_t> dc((size_t) T * K);
+                        for (size_t q = 0; q < dc.size(); ++q) dc[q] = (int8_t) (dbuf[q] > PRIMES[t] / 2 ? (int) dbuf[q] - (int) PRIMES[t] : (int) dbuf[q]);
+                        std::vector<int32_t> ref((size_t) T * N);
+                        gemm_i8_tn(dc.data(), K, wi8.data(), K, T, N, K, ref.data(), N);
+                        wonly_match = true;
+                        for (size_t q = 0; wonly_match && q < ref.size(); ++q) wonly_match = dwg[q] == mod_p(ref[q], PRIMES[t]);
+                        s_wonly = best_ms;
+                    }
+#endif
                 }
                 if (t == 0) {
                     st0 = st_cpu;
@@ -369,7 +397,8 @@ int main(int argc, char ** argv) {
                        s_cheat_cpu > 0 ? (s_cpu / np) / s_cheat_cpu : 0.0);
             }
             printf("           prep: header noise %.1f ms of %.1f per plane\n", s_noise / np, s_prep / np);
-            printf("           denoise rank-2R path %.1f ms, n_out-row path %.1f ms, %s\n", s_den_rank, s_den_rows, denoise_paths_agree ? "identical" : "DIFFER");
+            printf("           denoise rank-2R path %.1f ms, n_out-row path %.1f ms, %s; GPU (A'-A) W %.2f ms %s\n", s_den_rank, s_den_rows,
+                   denoise_paths_agree ? "identical" : "DIFFER", s_wonly, s_wonly > 0 ? (wonly_match ? "MATCH" : "MISMATCH") : "n/a");
             printf("           best ticket %llu at (%u,%u,%u,%u,%u) winners %llu / %llu sub-tiles; proof %zu B %s\n", (unsigned long long) st0.best, st0.bi,
                    st0.bl, st0.bj, st0.su, st0.sv, (unsigned long long) st0.winners, (unsigned long long) st0.subtiles, proof_bytes, proof_ok ? "verifies" : "FAILS");
 
@@ -391,6 +420,7 @@ int main(int argc, char ** argv) {
                << ",\n     \"gpu_bit_exact_vs_cpu\": " << (gpu_planes && cpu ? (gpu_match ? "true" : "false") : "null")
                << ", \"gpu_cheater_matches_cpu\": " << (gpu_planes && cpu && cheat_gpu_ran ? (cheat_match ? "true" : "false") : "null")
                << ", \"denoise_rank_ms\": " << s_den_rank << ", \"denoise_rows_ms\": " << s_den_rows << ", \"denoise_paths_agree\": " << (denoise_paths_agree ? "true" : "false")
+               << ", \"gpu_wonly_denoise_ms\": " << s_wonly << ", \"gpu_wonly_matches_cpu\": " << (s_wonly > 0 ? (wonly_match ? "true" : "false") : "null")
                << ", \"best_ticket\": " << st0.best << ", \"winners\": " << st0.winners << ", \"subtiles\": " << st0.subtiles
                << ", \"proof_bytes\": " << proof_bytes << ", \"proof_verifies\": " << (proof_ok ? "true" : "false") << "}";
             first = false;

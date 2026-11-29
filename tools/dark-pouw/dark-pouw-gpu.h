@@ -23,7 +23,9 @@ int gpu_row_multiple(const gpu_ctx * ctx);
 gpu_weight * gpu_weight_upload(gpu_ctx * ctx, const tern_weight & w);
 void gpu_weight_free(gpu_weight * gw);
 
-enum gpu_flags { GPU_HASH = 1, GPU_RUNSUM = 2, GPU_NOWEIGHT = 8 };
+// GPU_WONLY: the plain product a1 W mod p (W half of every slab only, no hashing; pl and fr are not read) for the
+// miner's denoise term (A' - A) W.
+enum gpu_flags { GPU_HASH = 1, GPU_RUNSUM = 2, GPU_NOWEIGHT = 8, GPU_WONLY = 16 };
 
 struct gpu_run {
     double gpu_ms  = 0; // kernel time from the command buffer

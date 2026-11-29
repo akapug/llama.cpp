@@ -61,7 +61,7 @@ const spv_ref SPV[N_TM][2] = {
 
 constexpr uint32_t N_BIND = 8;
 constexpr uint32_t PUSH_BYTES = 48;
-constexpr uint32_t F_Q = 4;
+constexpr uint32_t F_Q = 4, F_WONLY = 16;
 constexpr int NH_KEY_WORDS = 64 + 4 * 3;
 
 std::string vkerr(const char * what, VkResult r) { return std::string(what) + " failed (VkResult " + std::to_string((int) r) + ")"; }
@@ -468,9 +468,12 @@ bool gpu_mine_plane_begin(gpu_ctx * c, int slot_idx, gpu_weight * gw, int64_t m,
         return false;
     }
     uint8_t * up = (uint8_t *) S.up.map;
+    const bool w_only = (flags & GPU_WONLY) != 0;
     memcpy(up + o_a1, a1, mk);
-    memcpy(up + o_pl, pl, mk);
-    memcpy(up + o_fr, fr, rn);
+    if (!w_only) {
+        memcpy(up + o_pl, pl, mk);
+        memcpy(up + o_fr, fr, rn);
+    }
     memcpy(up + o_mid, mid.data(), mid.size());
 
     const buf * bind[N_BIND] = {&S.d_a1, &S.d_pl, &gw->blocks, gw->has_q ? &gw->q : &c->dummy, &S.d_fr, &S.d_mid, &S.d_c, &S.d_best};
@@ -487,7 +490,7 @@ bool gpu_mine_plane_begin(gpu_ctx * c, int slot_idx, gpu_weight * gw, int64_t m,
     }
     vkUpdateDescriptorSets(c->dev, N_BIND, wr, 0, nullptr);
     const uint32_t push[12] = {(uint32_t) m, (uint32_t) k, (uint32_t) n, (uint32_t) n_out, PRIMES[t], (uint32_t) t,
-                               (uint32_t) ((flags & (GPU_HASH | GPU_RUNSUM)) | (gw->has_q ? F_Q : 0)),
+                               (uint32_t) ((flags & (GPU_HASH | GPU_RUNSUM)) | (gw->has_q ? F_Q : 0) | ((flags & GPU_WONLY) ? F_WONLY : 0)),
                                (uint32_t) kt, (uint32_t) target, (uint32_t) (target >> 32), 0, 0};
 
     VkCommandBuffer cb = S.cb;
@@ -495,8 +498,10 @@ bool gpu_mine_plane_begin(gpu_ctx * c, int slot_idx, gpu_weight * gw, int64_t m,
     vkCmdResetQueryPool(cb, S.qpool, 0, 2);
     VkBufferCopy cps[4] = {{o_a1, 0, (VkDeviceSize) al(mk)}, {o_pl, 0, (VkDeviceSize) al(mk)}, {o_fr, 0, (VkDeviceSize) al(rn)}, {o_mid, 0, (VkDeviceSize) al(mid.size())}};
     vkCmdCopyBuffer(cb, S.up.b, S.d_a1.b, 1, &cps[0]);
-    vkCmdCopyBuffer(cb, S.up.b, S.d_pl.b, 1, &cps[1]);
-    vkCmdCopyBuffer(cb, S.up.b, S.d_fr.b, 1, &cps[2]);
+    if (!w_only) {
+        vkCmdCopyBuffer(cb, S.up.b, S.d_pl.b, 1, &cps[1]);
+        vkCmdCopyBuffer(cb, S.up.b, S.d_fr.b, 1, &cps[2]);
+    }
     vkCmdCopyBuffer(cb, S.up.b, S.d_mid.b, 1, &cps[3]);
     barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipe[var]);

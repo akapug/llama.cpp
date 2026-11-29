@@ -47,6 +47,7 @@
 #define F_RUNSUM 2u
 #define F_Q      4u
 #define F_NH     8u
+#define F_WONLY  16u   // plain product A W mod p: only the W half of the slab, no hashing (the miner's denoise D W)
 
 #define NH_ROUNDS 4
 #define NH_MSG_WORDS 64
@@ -278,6 +279,8 @@ void main() {
     const bool runsum = (args.flags & F_RUNSUM) != 0u;
     const bool has_q = (args.flags & F_Q) != 0u;
     const bool nh_mode = (args.flags & F_NH) != 0u;
+    const bool w_only = (args.flags & F_WONLY) != 0u;
+    const uint n_chunks = w_only ? uint(KCH) : 2u * uint(KCH);
     const uint64_t target = (uint64_t(args.target_hi) << 32) | uint64_t(args.target_lo);
     // Rows of this row tile that belong to the job (M is a multiple of 16; the last row tile may be short).
     const uint rows_here = min(uint(R), args.M - i * R);
@@ -308,7 +311,7 @@ void main() {
             acc[x] = 0;
         }
 
-        for (uint c = 0u; c < 2u * KCH; ++c) {
+        for (uint c = 0u; c < n_chunks; ++c) {
             barrier();
             const bool left = c < KCH;
             const uint cc = left ? c : c - KCH;

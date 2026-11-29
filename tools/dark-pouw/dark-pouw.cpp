@@ -1016,23 +1016,31 @@ static void denoise_plane_rows(const job & jb, int t, const plane_prep & pp, con
     });
 }
 
+void denoise_d_rows(const job & jb, const plane_prep & pp, int t, int64_t n_out, uint8_t * d) {
+    const uint32_t p = PRIMES[t];
+    const int64_t k = jb.k;
+    for (int64_t q = 0; q < n_out * k; ++q) d[q] = mod_p((int64_t) pp.a1[(size_t) q] - jb.a[t][(size_t) q], p);
+}
+
 void denoise_planes_rows(const job & jb, const std::vector<plane_prep> & pps, const std::vector<std::vector<uint8_t>> & c_primes, int64_t n_out,
-                         std::vector<std::vector<uint8_t>> & c) {
-    GGML_ASSERT(jb.w_i8 != nullptr);
+                         std::vector<std::vector<uint8_t>> & c, const std::vector<std::vector<uint8_t>> * dw_modp) {
+    GGML_ASSERT(dw_modp != nullptr || jb.w_i8 != nullptr);
     const int np = (int) pps.size();
     const int64_t k = jb.k, n = jb.n, kt = k / R, rows = (int64_t) np * n_out;
     // D = A' - A of every plane, stacked: row t n_out + r is plane t, row r (centered mod p_t)
-    std::vector<int8_t> d((size_t) rows * k);
+    std::vector<int8_t> d(dw_modp ? 0 : (size_t) rows * k);
     // S_t = sum_l P_l of every plane (n_out x R, centered)
     std::vector<int8_t> sp((size_t) rows * R);
     for (int t = 0; t < np; ++t) {
         const uint32_t p = PRIMES[t];
         const plane_prep & pp = pps[(size_t) t];
         for (int64_t r = 0; r < n_out; ++r) {
-            int8_t * dr = &d[(size_t) (t * n_out + r) * k];
-            for (int64_t q = 0; q < k; ++q) {
-                const uint8_t v = mod_p((int64_t) pp.a1[(size_t) r * k + q] - jb.a[t][(size_t) r * k + q], p);
-                dr[q] = (int8_t) (v > p / 2 ? (int) v - (int) p : (int) v);
+            if (!dw_modp) {
+                int8_t * dr = &d[(size_t) (t * n_out + r) * k];
+                for (int64_t q = 0; q < k; ++q) {
+                    const uint8_t v = mod_p((int64_t) pp.a1[(size_t) r * k + q] - jb.a[t][(size_t) r * k + q], p);
+                    dr[q] = (int8_t) (v > p / 2 ? (int) v - (int) p : (int) v);
+                }
             }
             for (int cc = 0; cc < R; ++cc) {
                 uint32_t acc = 0;
@@ -1047,14 +1055,17 @@ void denoise_planes_rows(const job & jb, const std::vector<plane_prep> & pps, co
     c.assign((size_t) np, std::vector<uint8_t>((size_t) n_out * n, 0));
     parallel_for(n / R, [&](int64_t j) {
         std::vector<int32_t> dw((size_t) rows * R), pf((size_t) n_out * R);
-        gemm_i8_tn(d.data(), k, jb.w_i8 + (size_t) j * R * k, k, rows, R, k, dw.data(), R); // one pass over W for all planes
+        if (!dw_modp) {
+            gemm_i8_tn(d.data(), k, jb.w_i8 + (size_t) j * R * k, k, rows, R, k, dw.data(), R); // one pass over W for all planes
+        }
         for (int t = 0; t < np; ++t) {
             const uint32_t p = PRIMES[t];
             gemm_i8_tn(&sp[(size_t) t * n_out * R], R, &frt[(size_t) t][(size_t) j * R * R], R, n_out, R, R, pf.data(), R);
             for (int64_t r = 0; r < n_out; ++r) {
                 for (int v = 0; v < R; ++v) {
                     const size_t o = (size_t) r * n + j * R + v;
-                    const int64_t corr = (int64_t) dw[(size_t) (t * n_out + r) * R + v] + pf[(size_t) r * R + v];
+                    const int64_t dwv = dw_modp ? (int64_t) (*dw_modp)[(size_t) t][o] : (int64_t) dw[(size_t) (t * n_out + r) * R + v];
+                    const int64_t corr = dwv + pf[(size_t) r * R + v];
                     c[(size_t) t][o] = mod_p((int64_t) c_primes[(size_t) t][o] - corr, p);
                 }
             }

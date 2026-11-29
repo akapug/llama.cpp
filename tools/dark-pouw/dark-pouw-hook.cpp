@@ -100,6 +100,7 @@ struct state {
     bool gpu_checked = false;
     bool gpu_ok = true;
     std::set<int64_t> gpu_checked_m; // job row counts whose first plane was compared with the CPU miner
+    std::set<int64_t> gpu_wonly_checked_m; // row counts whose first W-only (denoise) product was compared with the CPU
     double gpu_kernel_ms = 0;
 };
 
@@ -356,7 +357,42 @@ void compute(ggml_tensor * dst, const ggml_tensor * wt, const ggml_tensor * xt, 
     }
     if (fused_denoise) {
         t0 = now_ms();
-        denoise_planes_rows(jb, pps, c_primes, T, yp);
+#ifdef DPW_HAVE_GPU
+        if (overlap) {
+            // the miner's (A' - A) W of every plane on its GPU (W-only product of the same kernel), the rest on the CPU
+            const int64_t md = (T + SUB - 1) / SUB * SUB;
+            std::vector<std::vector<uint8_t>> dw((size_t) cp.n_planes);
+            std::vector<uint8_t> dbuf((size_t) md * K, 0);
+            for (int t = 0; t < cp.n_planes; ++t) {
+                denoise_d_rows(jb, pps[(size_t) t], t, T, dbuf.data());
+                std::string err;
+                gpu_run run;
+                mine_stats st_unused;
+                if (!gpu_mine_plane_begin(S->g, 0, we.gw, md, K, N, t, h, dbuf.data(), dbuf.data(), pps[(size_t) t].nz.fr.data(), 0, GPU_WONLY, T, err) ||
+                    !gpu_mine_plane_end(S->g, 0, dw[(size_t) t], st_unused, nullptr, run, err)) {
+                    GGML_ABORT("dark-pouw: GPU W-only product failed on %s: %s", wt->name, err.c_str());
+                }
+                S->gpu_kernel_ms += run.gpu_ms;
+                if (S->gpu_wonly_checked_m.insert(md).second) {
+                    // first W-only product at each row count against the CPU int8 GEMM
+                    std::vector<int8_t> dc((size_t) T * K);
+                    for (size_t q = 0; q < dc.size(); ++q) dc[q] = (int8_t) (dbuf[q] > PRIMES[t] / 2 ? (int) dbuf[q] - (int) PRIMES[t] : (int) dbuf[q]);
+                    std::vector<int32_t> ref((size_t) T * N);
+                    gemm_i8_tn(dc.data(), K, w_i8.data(), K, T, N, K, ref.data(), N);
+                    bool same = true;
+                    for (size_t q = 0; same && q < ref.size(); ++q) same = dw[(size_t) t][q] == mod_p(ref[q], PRIMES[t]);
+                    if (!same) {
+                        GGML_ABORT("dark-pouw: GPU W-only product differs from the CPU GEMM on %s (M=%lld, plane %d)", wt->name, (long long) md, t);
+                    }
+                    fprintf(stderr, "dark-pouw: GPU W-only product matches the CPU GEMM at M=%lld (%s, plane %d)\n", (long long) md, wt->name, t);
+                }
+            }
+            denoise_planes_rows(jb, pps, c_primes, T, yp, &dw);
+        } else
+#endif
+        {
+            denoise_planes_rows(jb, pps, c_primes, T, yp);
+        }
         ms.denoise += now_ms() - t0;
     }
     S->winners += st_all.winners;

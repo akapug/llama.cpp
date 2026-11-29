@@ -208,8 +208,11 @@ void denoise_plane(const job & jb, int t, const plane_prep & pp, const std::vect
 // All planes of a job at once on the n_out-row path: (A' - A) W for every plane in one pass over W (stacked
 // n_planes n_out rows), plus each plane's (sum_l P_l) F_R. Equals denoise_plane(..., denoise_path::rows) per plane.
 // Needs jb.w_i8.
+// dw: optional (A' - A) W mod p of every plane (n_out x N residues each, e.g. from the GPU); then only the
+// (sum_l P_l) F_R terms run here. denoise_d_rows writes plane t's A' - A (n_out x K residues).
 void denoise_planes_rows(const job & jb, const std::vector<plane_prep> & pps, const std::vector<std::vector<uint8_t>> & c_primes, int64_t n_out,
-                         std::vector<std::vector<uint8_t>> & c);
+                         std::vector<std::vector<uint8_t>> & c, const std::vector<std::vector<uint8_t>> * dw = nullptr);
+void denoise_d_rows(const job & jb, const plane_prep & pp, int t, int64_t n_out, uint8_t * d);
 
 // fused K-loop mining on the noised operands: C' (first n_out rows) and transcript stats
 void mine_plane_cpu(const job & jb, const header & h, int t, const plane_prep & pp, uint64_t target, transcript tm, bool do_hash, int64_t n_out,
