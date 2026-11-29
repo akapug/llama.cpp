@@ -1466,6 +1466,35 @@ bool verify_tile(const header & h, int64_t m, int64_t k, int64_t n, int n_planes
     return memcmp(m_sub, pf.m_sub, 256) == 0;
 }
 
+static size_t weight_leaf_index(int64_t k, int64_t n, int t, int bl, int bj, int sv) {
+    return (size_t) t * (size_t) ((k / R) * (n / SUB)) + ((size_t) bl * (n / R) + bj) * (R / SUB) + sv;
+}
+
+registered_weight register_weight(const tern_weight & w, int n_planes, merkle * tree) {
+    merkle local;
+    merkle & mt = tree ? *tree : local;
+    mt.build(weight_leaves(w, n_planes));
+    registered_weight rw;
+    rw.k = w.k;
+    rw.n = w.n;
+    rw.n_planes = n_planes;
+    rw.root = mt.root();
+    return rw;
+}
+
+std::vector<digest> weight_opening(const merkle & wtree, int64_t k, int64_t n, const tile_proof & pf) {
+    return wtree.path(weight_leaf_index(k, n, pf.t, pf.l, pf.j, pf.sv));
+}
+
+bool verify_tile_registered(const header & h, int64_t m, int64_t k, int64_t n, int n_planes, const tile_proof & pf, uint64_t target,
+                            const registered_weight & w, const std::vector<digest> & w_path) {
+    if (k != w.k || n != w.n || n_planes != w.n_planes || !verify_tile(h, m, k, n, n_planes, pf, target)) {
+        return false;
+    }
+    const digest leaf = strip_leaf_hash('B', pf.t, pf.l, pf.j, pf.sv, pf.b_strip.data(), pf.b_strip.size());
+    return merkle_verify(w.root, leaf, weight_leaf_index(k, n, pf.t, pf.l, pf.j, pf.sv), w_path);
+}
+
 // ---------------------------------------------------------------- Freivalds settlement
 
 static const uint64_t P61 = (1ULL << 61) - (1ULL << 54) + 1;

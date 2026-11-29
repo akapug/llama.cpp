@@ -161,6 +161,9 @@ int main(int argc, char ** argv) {
         }
         check(same, "all-plane fused denoise == crate C of every plane");
     }
+    merkle w_tree;
+    const registered_weight w_reg = register_weight(w, n_planes, &w_tree);
+    check(js.find("\"w_registered_root\":\"" + hex(w_reg.root.data(), 32) + "\"") != std::string::npos, "registered weight root == crate");
     size_t at = 0;
     for (int t = 0; t < n_planes; ++t) {
         at = js.find("{\"p\":", at + 1);
@@ -198,12 +201,40 @@ int main(int argc, char ** argv) {
         mine_stats cz = solve_plane_cheater_cpu(m, k, n, h, t, target, nullptr);
         check(cz.best == json_u64(js, at, "cheat_best") && cz.winners == json_u64(js, at, "cheat_winners"), "stacked cheater == crate");
 
+        // The target is the one fixed before mining; a plane without a winner has no valid proof at it.
         tile_proof pf = prove_tile(jb, h, t, po.st);
-        check(verify_tile(h, m, k, n, n_planes, pf, po.st.best + 1), "winning tile proof verifies");
+        const std::vector<digest> w_path = weight_opening(w_tree, k, n, pf);
+        check(verify_tile(h, m, k, n, n_planes, pf, target) == (po.st.winners > 0), "best tile verifies at the committed target iff it wins");
+        check(verify_tile_registered(h, m, k, n, n_planes, pf, UINT64_MAX, w_reg, w_path), "best tile opens against the registered weight");
         tile_proof bad = pf;
         bad.a_strip[3] = (uint8_t) ((bad.a_strip[3] + 1) % PRIMES[t]);
-        check(!verify_tile(h, m, k, n, n_planes, bad, po.st.best + 1), "tampered proof rejected");
+        check(!verify_tile(h, m, k, n, n_planes, bad, UINT64_MAX), "tampered proof rejected");
         printf("  proof %zu bytes\n", pf.bytes());
+    }
+    // #tooth: the stacked-H cheater's own job (A = 0, every weight scale 0, so B = 0). Its best tile verifies under its
+    // own root, so verify_tile alone accepts it; verify_tile_registered rejects it for any opening it can build.
+    {
+        tern_weight wz = w;
+        wz.q.assign((size_t) n * (k / R), 0);
+        job jz;
+        jz.m = m; jz.k = k; jz.n = n; jz.n_planes = n_planes; jz.w = &wz;
+        jz.a.assign(n_planes, std::vector<uint8_t>((size_t) m * k, 0));
+        jz.commit();
+        header hz = h;
+        hz.root = jz.tree.root();
+        const uint64_t easy = UINT64_MAX / 4;
+        mine_stats cz = solve_plane_cheater_cpu(m, k, n, hz, 0, easy, nullptr);
+        tile_proof pz = prove_tile(jz, hz, 0, cz);
+        merkle wz_tree;
+        register_weight(wz, n_planes, &wz_tree);
+        check(cz.winners > 0 && verify_tile(hz, m, k, n, n_planes, pz, easy), "cheater's zero-job proof passes the root-only verifier");
+        check(!verify_tile_registered(hz, m, k, n, n_planes, pz, easy, w_reg, weight_opening(w_tree, k, n, pz)) &&
+                  !verify_tile_registered(hz, m, k, n, n_planes, pz, easy, w_reg, weight_opening(wz_tree, k, n, pz)),
+              "registered-weight verifier rejects the cheater's proof");
+        registered_weight other = w_reg;
+        other.n_planes = n_planes - 1;
+        tile_proof ph = prove_tile(jb, h, 0, solve_plane_cpu(jb, h, 0, easy, transcript::product_tile, true, m).st);
+        check(!verify_tile_registered(h, m, k, n, n_planes, ph, easy, other, weight_opening(w_tree, k, n, ph)), "record with another plane count rejected");
     }
     // joint rounding vectors: (u0, u1, u2) -> the three F_p61 shares, same dealer streams as the crate
     {

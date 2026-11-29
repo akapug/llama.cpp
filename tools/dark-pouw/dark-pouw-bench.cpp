@@ -368,8 +368,10 @@ int main(int argc, char ** argv) {
                 }
                 if (t == 0) {
                     st0 = st_cpu;
+                    // At the target fixed before mining: a nonce without a winner has no valid proof.
                     tile_proof pf = prove_tile(jb, h, t, st_cpu);
-                    proof_ok = verify_tile(h, M, K, N, cp.n_planes, pf, st_cpu.best + 1);
+                    proof_ok = verify_tile(h, M, K, N, cp.n_planes, pf, target) == (st_cpu.winners > 0) &&
+                               verify_tile(h, M, K, N, cp.n_planes, pf, UINT64_MAX);
                     proof_bytes = pf.bytes();
                     // stacked-H cheater on the same header
                     std::vector<uint8_t> hs;

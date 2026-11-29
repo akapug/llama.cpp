@@ -239,6 +239,24 @@ struct tile_proof {
 tile_proof prove_tile(const job & jb, const header & h, int t, const mine_stats & st);
 bool verify_tile(const header & h, int64_t m, int64_t k, int64_t n, int n_planes, const tile_proof & pf, uint64_t target);
 
+// Registry record of one weight at one plane count: the Merkle root over weight_leaves(w, n_planes) on their own
+// (the same leaves, order and zero padding as the B part of every job tree). Same root as the crate's
+// weight_binding::WeightTree for the same weight planes.
+struct registered_weight {
+    int64_t k = 0, n = 0;
+    int n_planes = 0;
+    digest root{};
+};
+// The record and, if tree is given, the tree whose paths open B strips against it.
+registered_weight register_weight(const tern_weight & w, int n_planes, merkle * tree = nullptr);
+// Path of the proof's B strip (t, l, j, sv) in a register_weight tree.
+std::vector<digest> weight_opening(const merkle & wtree, int64_t k, int64_t n, const tile_proof & pf);
+// verify_tile, and the proof's B strip opens against the registered weight under the job's own dims and plane count.
+// Without it a miner commits its own job: with B = 0 every tile is H_{i,l} F_{R,j} (the stacked-H cheater), whose
+// proofs verify_tile accepts.
+bool verify_tile_registered(const header & h, int64_t m, int64_t k, int64_t n, int n_planes, const tile_proof & pf, uint64_t target,
+                            const registered_weight & w, const std::vector<digest> & w_path);
+
 // Generic mod-p products (centered int8 operands, exact int32 accumulation)
 // C[m][n] = sum_k X[m][k] Y[k][n] mod p; X is rows x depth, Yt is cols x depth (transposed), both centered int8
 void gemm_i8_tn(const int8_t * X, int64_t ldx, const int8_t * Yt, int64_t ldy, int64_t rows, int64_t cols, int64_t depth, int32_t * out, int64_t ldo);
