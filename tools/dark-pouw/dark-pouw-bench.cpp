@@ -193,6 +193,8 @@ int main(int argc, char ** argv) {
         const std::vector<digest> wl = weight_leaves(lw.w, cp.n_planes);
         merkle_suffix wtree;
         wtree.build(wl, 3);
+        std::vector<int8_t> wi8;
+        tern_weight_decode_all(lw.w, wi8);
         const double t_wleaves = now_ms() - t0;
         printf("\n%s  K=%lld N=%lld  L=%d -> %d planes (Q=%llu, delta=%llu)  weight leaves %.0f ms (cached per weight)\n", name.c_str(), (long long) K,
                (long long) N, L, cp.n_planes, (unsigned long long) cp.q, (unsigned long long) cp.delta, t_wleaves);
@@ -204,7 +206,7 @@ int main(int argc, char ** argv) {
             const int np = std::min(planes_measured, cp.n_planes);
             std::mt19937_64 rng(1234 + T);
             job jb;
-            jb.m = M; jb.k = K; jb.n = N; jb.n_planes = cp.n_planes; jb.w = &lw.w;
+            jb.m = M; jb.k = K; jb.n = N; jb.n_planes = cp.n_planes; jb.w = &lw.w; jb.w_i8 = wi8.data();
             jb.a.assign(cp.n_planes, std::vector<uint8_t>((size_t) (M * K), 0));
             for (int t = 0; t < cp.n_planes; ++t) {
                 for (int64_t q = 0; q < T * K; ++q) jb.a[t][q] = (uint8_t) (rng() % PRIMES[t]);
@@ -313,7 +315,11 @@ int main(int argc, char ** argv) {
                     t0 = now_ms();
                     denoise_plane(jb, t, pp, c_cpu, T, c_rows, denoise_path::rows);
                     s_den_rows = now_ms() - t0;
-                    denoise_paths_agree = c_rank == c_rows && c_rank == c;
+                    std::vector<std::vector<uint8_t>> c_fused;
+                    if (jb.w_i8) {
+                        denoise_planes_rows(jb, std::vector<plane_prep>{pp}, std::vector<std::vector<uint8_t>>{c_cpu}, T, c_fused);
+                    }
+                    denoise_paths_agree = c_rank == c_rows && c_rank == c && (!jb.w_i8 || c_fused[0] == c_rows);
                 }
                 if (t == 0) {
                     st0 = st_cpu;

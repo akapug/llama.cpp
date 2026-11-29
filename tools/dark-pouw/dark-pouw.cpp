@@ -872,6 +872,52 @@ static void denoise_plane_rows(const job & jb, int t, const plane_prep & pp, con
     });
 }
 
+void denoise_planes_rows(const job & jb, const std::vector<plane_prep> & pps, const std::vector<std::vector<uint8_t>> & c_primes, int64_t n_out,
+                         std::vector<std::vector<uint8_t>> & c) {
+    GGML_ASSERT(jb.w_i8 != nullptr);
+    const int np = (int) pps.size();
+    const int64_t k = jb.k, n = jb.n, kt = k / R, rows = (int64_t) np * n_out;
+    // D = A' - A of every plane, stacked: row t n_out + r is plane t, row r (centered mod p_t)
+    std::vector<int8_t> d((size_t) rows * k);
+    // S_t = sum_l P_l of every plane (n_out x R, centered)
+    std::vector<int8_t> sp((size_t) rows * R);
+    for (int t = 0; t < np; ++t) {
+        const uint32_t p = PRIMES[t];
+        const plane_prep & pp = pps[(size_t) t];
+        for (int64_t r = 0; r < n_out; ++r) {
+            int8_t * dr = &d[(size_t) (t * n_out + r) * k];
+            for (int64_t q = 0; q < k; ++q) {
+                const uint8_t v = mod_p((int64_t) pp.a1[(size_t) r * k + q] - jb.a[t][(size_t) r * k + q], p);
+                dr[q] = (int8_t) (v > p / 2 ? (int) v - (int) p : (int) v);
+            }
+            for (int cc = 0; cc < R; ++cc) {
+                uint32_t acc = 0;
+                for (int64_t l = 0; l < kt; ++l) acc += pp.pl[(size_t) r * k + l * R + cc];
+                const uint8_t v = (uint8_t) (acc % p);
+                sp[(size_t) (t * n_out + r) * R + cc] = (int8_t) (v > p / 2 ? (int) v - (int) p : (int) v);
+            }
+        }
+    }
+    std::vector<std::vector<int8_t>> frt((size_t) np);
+    for (int t = 0; t < np; ++t) frt[(size_t) t] = transpose_centered(pps[(size_t) t].nz.fr.data(), R, n, PRIMES[t]); // N x R
+    c.assign((size_t) np, std::vector<uint8_t>((size_t) n_out * n, 0));
+    parallel_for(n / R, [&](int64_t j) {
+        std::vector<int32_t> dw((size_t) rows * R), pf((size_t) n_out * R);
+        gemm_i8_tn(d.data(), k, jb.w_i8 + (size_t) j * R * k, k, rows, R, k, dw.data(), R); // one pass over W for all planes
+        for (int t = 0; t < np; ++t) {
+            const uint32_t p = PRIMES[t];
+            gemm_i8_tn(&sp[(size_t) t * n_out * R], R, &frt[(size_t) t][(size_t) j * R * R], R, n_out, R, R, pf.data(), R);
+            for (int64_t r = 0; r < n_out; ++r) {
+                for (int v = 0; v < R; ++v) {
+                    const size_t o = (size_t) r * n + j * R + v;
+                    const int64_t corr = (int64_t) dw[(size_t) (t * n_out + r) * R + v] + pf[(size_t) r * R + v];
+                    c[(size_t) t][o] = mod_p((int64_t) c_primes[(size_t) t][o] - corr, p);
+                }
+            }
+        }
+    });
+}
+
 void denoise_plane(const job & jb, int t, const plane_prep & pp, const std::vector<uint8_t> & c_prime, int64_t n_out, std::vector<uint8_t> & c, denoise_path path) {
     if (path == denoise_path::rows || (path == denoise_path::automatic && (n_out + 3) / 4 * 4 < R)) {
         denoise_plane_rows(jb, t, pp, c_prime, n_out, c);
@@ -1717,14 +1763,16 @@ cipher_params choose_params_3pc(int64_t k, int L, int x_max, int e_max) {
     GGML_ABORT("dark-pouw: no plane count covers the 3-party combine at K=%lld L=%d", (long long) k, L);
 }
 
-// Per plane, custodian p's partial G_p W (T x N residues).
-static void custodian_partial(const cmlwe_ct & ct, int p, int pl, int64_t k, int64_t n, const int8_t * w_i8, std::vector<uint8_t> & out) {
-    const uint32_t pr = PRIMES[pl];
-    const int64_t t_tok = ct.t_tok;
-    std::vector<int8_t> gc((size_t) t_tok * k, 0);
-    center_bytes(ct.g[p][pl].data(), gc.data(), (size_t) t_tok * k, pr);
-    out.assign((size_t) t_tok * n, 0);
-    gemm_modp(gc.data(), k, w_i8, k, t_tok, n, k, pr, [&](int64_t r, int64_t c, int32_t v) { out[(size_t) r * n + c] = mod_p(v, pr); });
+// Custodian p's partials G_p W of every plane (T x N residues each), in one pass over W: its n_planes T rows stacked.
+static void custodian_partials(const cmlwe_ct & ct, int p, int np, int64_t k, int64_t n, const int8_t * w_i8, std::vector<std::vector<uint8_t>> & out) {
+    const int64_t t_tok = ct.t_tok, rows = (int64_t) np * t_tok;
+    std::vector<int8_t> gc((size_t) rows * k, 0);
+    for (int pl = 0; pl < np; ++pl) center_bytes(ct.g[p][pl].data(), &gc[(size_t) pl * t_tok * k], (size_t) t_tok * k, PRIMES[pl]);
+    out.assign((size_t) np, std::vector<uint8_t>((size_t) t_tok * n, 0));
+    gemm_modp(gc.data(), k, w_i8, k, rows, n, k, 0, [&](int64_t r, int64_t c, int32_t v) {
+        const int64_t pl = r / t_tok;
+        out[(size_t) pl][(size_t) (r % t_tok) * n + c] = mod_p(v, PRIMES[pl]);
+    });
 }
 
 // Garner CRT of per-plane residues into [0, Q).
@@ -1783,8 +1831,8 @@ bool cmlwe_decrypt_3pc(const cmlwe_key & key, const cmlwe_ct & ct, const tern_we
     double t0 = now_ms();
     std::array<std::vector<uint64_t>, 3> u;
     for (int p = 0; p < 3; ++p) {
-        std::vector<std::vector<uint8_t>> part(np);
-        for (int pl = 0; pl < np; ++pl) custodian_partial(ct, p, pl, k, n, w_i8, part[pl]);
+        std::vector<std::vector<uint8_t>> part;
+        custodian_partials(ct, p, np, k, n, w_i8, part);
         u[p].resize(len);
         parallel_for(t_tok, [&](int64_t t) {
             for (int64_t c = 0; c < n; ++c) {

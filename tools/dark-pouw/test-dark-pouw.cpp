@@ -95,6 +95,30 @@ int main(int argc, char ** argv) {
     }
 
     const uint64_t target = UINT64_MAX / 64;
+    {
+        // denoise of every plane in one pass over W (stacked rows) == crate C of each plane
+        std::vector<int8_t> wi8;
+        tern_weight_decode_all(w, wi8);
+        job jf = jb;
+        jf.w_i8 = wi8.data();
+        std::vector<plane_prep> pps;
+        std::vector<std::vector<uint8_t>> cps;
+        for (int t = 0; t < n_planes; ++t) {
+            pps.push_back(prepare_plane(jf, h, t));
+            std::vector<uint8_t> cp_;
+            mine_stats st_;
+            mine_plane_cpu(jf, h, t, pps.back(), target, transcript::product_tile, false, m, cp_, st_);
+            cps.push_back(cp_);
+        }
+        std::vector<std::vector<uint8_t>> cf;
+        denoise_planes_rows(jf, pps, cps, m, cf);
+        bool same = true;
+        for (int t = 0; t < n_planes; ++t) {
+            const std::string cref = slurp(pre + ".c" + std::to_string(t) + ".bin");
+            same &= cref.size() == cf[t].size() && memcmp(cref.data(), cf[t].data(), cref.size()) == 0;
+        }
+        check(same, "all-plane fused denoise == crate C of every plane");
+    }
     size_t at = 0;
     for (int t = 0; t < n_planes; ++t) {
         at = js.find("{\"p\":", at + 1);

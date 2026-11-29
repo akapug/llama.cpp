@@ -205,6 +205,12 @@ enum class denoise_path { automatic, rank, rows };
 void denoise_plane(const job & jb, int t, const plane_prep & pp, const std::vector<uint8_t> & c_prime, int64_t n_out, std::vector<uint8_t> & c,
                    denoise_path path = denoise_path::automatic);
 
+// All planes of a job at once on the n_out-row path: (A' - A) W for every plane in one pass over W (stacked
+// n_planes n_out rows), plus each plane's (sum_l P_l) F_R. Equals denoise_plane(..., denoise_path::rows) per plane.
+// Needs jb.w_i8.
+void denoise_planes_rows(const job & jb, const std::vector<plane_prep> & pps, const std::vector<std::vector<uint8_t>> & c_primes, int64_t n_out,
+                         std::vector<std::vector<uint8_t>> & c);
+
 // fused K-loop mining on the noised operands: C' (first n_out rows) and transcript stats
 void mine_plane_cpu(const job & jb, const header & h, int t, const plane_prep & pp, uint64_t target, transcript tm, bool do_hash, int64_t n_out,
                     std::vector<uint8_t> & c_prime, mine_stats & st, std::vector<mine_stats> * per_tile = nullptr);
