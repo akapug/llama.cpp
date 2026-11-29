@@ -146,6 +146,13 @@ void llama_backend_init(void) {
         if (hook) {
             llama_set_mul_mat_hook(hook);
             LLAMA_LOG_INFO("%s: PTQ1_0 matmuls routed through %s\n", __func__, lib);
+            using nl_reg_fn = const llama_nonlin_hook_i * (*)(void);
+            nl_reg_fn nl_reg = (nl_reg_fn) dlsym(h, "llama_nonlin_hook_register");
+            const llama_nonlin_hook_i * nl = nl_reg ? nl_reg() : nullptr;
+            if (nl) {
+                llama_set_nonlin_hook(nl);
+                LLAMA_LOG_INFO("%s: RMS_NORM, SILU, SWIGLU, SOFT_MAX routed through %s\n", __func__, lib);
+            }
         } else {
             LLAMA_LOG_ERROR("%s: cannot load mul_mat hook from %s: %s\n", __func__, lib, h ? "no hook" : dlerror());
         }

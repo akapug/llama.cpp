@@ -1713,6 +1713,57 @@ ggml_tensor * llm_graph_context::build_hadamard_input(
 }
 
 static llama_mul_mat_hook_i g_mul_mat_hook = {};
+static llama_nonlin_hook_i g_nonlin_hook = {};
+
+void llama_set_nonlin_hook(const llama_nonlin_hook_i * hook) {
+    g_nonlin_hook = hook ? *hook : llama_nonlin_hook_i{};
+}
+
+// Same layout as ggml's private struct ggml_custom_op_params (ggml/src/ggml-impl.h), which GGML_OP_CUSTOM nodes keep
+// in op_params and the CPU backend reads back.
+struct llama_custom_op_params_mirror {
+    ggml_custom_op_t fun;
+    int              n_tasks;
+    void           * userdata;
+};
+static_assert(sizeof(llama_custom_op_params_mirror) <= GGML_MAX_OP_PARAMS, "custom op params do not fit op_params");
+
+static void llama_nonlin_hook_op(ggml_tensor * dst, int ith, int nth, void * node_data) {
+    GGML_UNUSED(nth);
+    if (ith == 0) {
+        g_nonlin_hook.compute(dst, node_data, g_nonlin_hook.user_data);
+    }
+}
+
+void llama_nonlin_rewrite(ggml_cgraph * gf) {
+    if (!g_nonlin_hook.prepare || !gf) {
+        return;
+    }
+    for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+        ggml_tensor * node = ggml_graph_node(gf, i);
+        int kind = 0;
+        if (node->op == GGML_OP_RMS_NORM) {
+            kind = LLAMA_NONLIN_RMS_NORM;
+        } else if (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SILU) {
+            kind = LLAMA_NONLIN_SILU;
+        } else if (node->op == GGML_OP_GLU && ggml_get_glu_op(node) == GGML_GLU_OP_SWIGLU) {
+            kind = LLAMA_NONLIN_SWIGLU;
+        } else if (node->op == GGML_OP_SOFT_MAX) {
+            kind = LLAMA_NONLIN_SOFT_MAX;
+        }
+        if (kind == 0) {
+            continue;
+        }
+        void * data = g_nonlin_hook.prepare(kind, node, g_nonlin_hook.user_data);
+        if (!data) {
+            continue;
+        }
+        const llama_custom_op_params_mirror p = { llama_nonlin_hook_op, 1, data };
+        node->op = GGML_OP_CUSTOM;
+        memset(node->op_params, 0, sizeof(node->op_params));
+        memcpy(node->op_params, &p, sizeof(p));
+    }
+}
 
 void llama_set_mul_mat_hook(const llama_mul_mat_hook_i * hook) {
     g_mul_mat_hook = hook ? *hook : llama_mul_mat_hook_i{};

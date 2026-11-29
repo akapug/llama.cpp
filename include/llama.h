@@ -1702,6 +1702,26 @@ extern "C" {
     // the hook is copied; NULL restores ggml_mul_mat for graphs built afterwards
     LLAMA_API void llama_set_mul_mat_hook(const struct llama_mul_mat_hook_i * hook);
 
+    // Experimental: route the nonlinear ops RMS_NORM, SILU, GLU SWIGLU and SOFT_MAX of graphs built afterwards through a
+    // callback. prepare(kind, node) is asked once per matching node when the graph is built (before allocation); a
+    // non-NULL result makes the node a single-task GGML_OP_CUSTOM (same sources and shape) that calls
+    // compute(dst, node_data) when it runs. prepare must copy what it needs from the node's op_params, which the
+    // rewrite overwrites. llama_backend_init() installs it from LLAMA_MUL_MAT_HOOK_LIB when that library also exports
+    // `const struct llama_nonlin_hook_i * llama_nonlin_hook_register(void)`.
+    enum llama_nonlin_kind {
+        LLAMA_NONLIN_RMS_NORM = 1,
+        LLAMA_NONLIN_SILU     = 2,
+        LLAMA_NONLIN_SWIGLU   = 3,
+        LLAMA_NONLIN_SOFT_MAX = 4,
+    };
+    struct llama_nonlin_hook_i {
+        void * (*prepare)(int kind, const struct ggml_tensor * node, void * user_data);
+        void   (*compute)(struct ggml_tensor * dst, void * node_data, void * user_data);
+        void * user_data;
+    };
+    // the hook is copied; NULL stops the rewrite for graphs built afterwards
+    LLAMA_API void llama_set_nonlin_hook(const struct llama_nonlin_hook_i * hook);
+
     //
     // Performance utils
     //

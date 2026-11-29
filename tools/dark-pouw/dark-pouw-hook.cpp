@@ -11,10 +11,13 @@
 //   DPW_GPU=0|1            use the GPU miner if it loads       DPW_STATS=path      JSON written at exit
 //   DPW_SEED=n             fixed seeds (benchmark only)        DPW_TARGET_BITS=20  ticket target 2^(64-bits)
 //   DPW_PAD=16|128         job rows = T rounded up to 16 (default) or to 128
+//   DPW_NONLIN=0|1         RMS_NORM, SILU, SWIGLU, SOFT_MAX through three custodian processes (DPW_NONLIN_BIN,
+//                          DPW_NONLIN_THREADS=2); DPW_NONLIN_CHECK=n compares every n-th call per op with f32 (measurement)
 //   DPW_DENOISE=auto|rank|rows  denoise path (auto: n_out-row path below 128 active rows; rank: the E_R B' path always)
 //   DPW_COMBINE=3pc|client final combine: rotating-dealer joint rounding into custodian F_p61 shares (default), or
 //                          the client subtracts the three partials and rounds (single-party view of the phase)
 #include "dark-pouw.h"
+#include "dark-nonlin-client.h"
 #ifdef DPW_HAVE_GPU
 #include "dark-pouw-gpu.h"
 #if defined(DPW_HAVE_METAL)
@@ -71,6 +74,12 @@ struct bucket {
     phase_sum ms;
 };
 
+struct nl_rec {
+    int kind = 0;
+    float eps = 0, scale = 1, max_bias = 0;
+    int32_t swapped = 0;
+};
+
 struct state {
     std::mutex mu;
     bool all_layers = true;
@@ -79,6 +88,21 @@ struct state {
     int L = 127, d_lwe = 0, settle_every = 0, check_every = 0, target_bits = 20, pad = SUB;
     bool use_gpu = true, fixed_seed = false, combine_3pc = true, cache_w8 = false;
     std::vector<int8_t> w8_scratch;
+    // nonlinear ops through the three custodians (DPW_NONLIN=1)
+    bool nonlin = false;
+    // DPW_NONLIN_PROFILE=1: measurement only. The four ops are computed in cleartext here (no custodians) and their input
+    // ranges recorded, to size the custodians' windows; not a dark mode.
+    bool nonlin_profile = false;
+    double prof_abs_max[5][2] = {};   // per op: max |input 0| (x, gate, scores after the shift), max |input 1| (up)
+    uint64_t prof_hist[5][8] = {};    // per op: entries of |input 0| in [0,1), [1,2), [2,4), ..., [64, inf)
+    uint64_t prof_rms_ec_rows = 0;    // RMS_NORM rows where the eps term sets the scale exponent
+    int nonlin_threads = 2, nonlin_check_every = 0;
+    std::string nonlin_bin;
+    dnl_client * dnl = nullptr;
+    std::map<const ggml_tensor *, struct nl_rec> nl_recs;
+    uint64_t nl_calls[5] = {}, nl_checks[5] = {};
+    double nl_err_max[5] = {}, nl_ref_abs_max[5] = {};
+    std::vector<std::string> custodian_stats;
     denoise_path denoise = denoise_path::automatic;
     uint64_t seed = 0;
     std::string stats_path = "dark_pouw_stats.json";
@@ -532,10 +556,238 @@ void write_stats() {
            << ", \"ms\": " << phases(b.ms) << "}";
         first = false;
     }
-    js << "\n  }\n}\n";
+    js << "\n  }";
+    if (S->nonlin) {
+        if (S->dnl) {
+            S->custodian_stats = S->dnl->finish();
+        }
+        static const char * NAMES[5] = {"", "rms_norm", "silu", "swiglu", "soft_max"};
+        js << ",\n  \"nonlin\": {\"profile_cleartext_measurement_only\": " << (S->nonlin_profile ? "true" : "false") << ", \"custodian_threads\": " << S->nonlin_threads << ", \"check_every\": " << S->nonlin_check_every;
+        if (S->nonlin_profile) {
+            js << ", \"rms_rows_eps_sets_scale\": " << S->prof_rms_ec_rows << ", \"input_profile\": {";
+            for (int k2 = 1; k2 <= 4; ++k2) {
+                js << (k2 > 1 ? ", " : "") << "\"" << NAMES[k2] << "\": {\"max_abs_in0\": " << S->prof_abs_max[k2][0] << ", \"max_abs_in1\": " << S->prof_abs_max[k2][1] << ", \"hist_log2\": [";
+                for (int b = 0; b < 8; ++b) js << (b ? ", " : "") << S->prof_hist[k2][b];
+                js << "]}";
+            }
+            js << "}";
+        }
+        if (S->dnl) {
+            js << ", \"client_bytes_sent\": " << S->dnl->bytes_sent << ", \"client_bytes_recv\": " << S->dnl->bytes_recv << ", \"mac_checked_outputs\": " << S->dnl->mac_checked_outputs;
+        }
+        js << ",\n    \"ops\": {";
+        for (int k = 1; k <= 4; ++k) {
+            const dnl_op_stat st = S->dnl ? S->dnl->stat[k] : dnl_op_stat{};
+            js << (k > 1 ? ",\n      " : "\n      ") << "\"" << NAMES[k] << "\": {\"calls\": " << st.calls << ", \"elements\": " << st.elements << ", \"ms\": " << st.ms
+               << ", \"checked_calls\": " << S->nl_checks[k] << ", \"max_abs_err_vs_f32\": " << S->nl_err_max[k] << ", \"max_abs_ref\": " << S->nl_ref_abs_max[k] << "}";
+        }
+        js << "\n    },\n    \"custodians\": [";
+        for (size_t i = 0; i < S->custodian_stats.size(); ++i) js << (i ? ", " : "") << S->custodian_stats[i];
+        js << "]\n  }";
+    }
+    js << "\n}\n";
     std::ofstream(S->stats_path) << js.str();
     fprintf(stderr, "dark-pouw: %llu calls, stats in %s\n", (unsigned long long) S->calls, S->stats_path.c_str());
 }
+
+// ---------------------------------------------------------------- nonlinear ops through the custodians
+
+// Row-major copy of an F32 tensor of any strides (rows of ne[0]).
+std::vector<float> f32_rows(const ggml_tensor * t) {
+    GGML_ASSERT(t->type == GGML_TYPE_F32);
+    std::vector<float> out((size_t) ggml_nelements(t));
+    size_t o = 0;
+    for (int64_t i3 = 0; i3 < t->ne[3]; ++i3)
+        for (int64_t i2 = 0; i2 < t->ne[2]; ++i2)
+            for (int64_t i1 = 0; i1 < t->ne[1]; ++i1) {
+                const char * row = (const char *) t->data + i1 * t->nb[1] + i2 * t->nb[2] + i3 * t->nb[3];
+                for (int64_t i0 = 0; i0 < t->ne[0]; ++i0) out[o++] = *(const float *) (row + i0 * t->nb[0]);
+            }
+    return out;
+}
+
+void put_f32_rows(ggml_tensor * t, const std::vector<float> & v) {
+    GGML_ASSERT(t->type == GGML_TYPE_F32 && (int64_t) v.size() == ggml_nelements(t));
+    size_t o = 0;
+    for (int64_t i3 = 0; i3 < t->ne[3]; ++i3)
+        for (int64_t i2 = 0; i2 < t->ne[2]; ++i2)
+            for (int64_t i1 = 0; i1 < t->ne[1]; ++i1) {
+                char * row = (char *) t->data + i1 * t->nb[1] + i2 * t->nb[2] + i3 * t->nb[3];
+                for (int64_t i0 = 0; i0 < t->ne[0]; ++i0) *(float *) (row + i0 * t->nb[0]) = v[o++];
+            }
+}
+
+void * nl_prepare(int kind, const ggml_tensor * node, void *) {
+    nl_rec r;
+    r.kind = kind;
+    if (node->type != GGML_TYPE_F32 || node->src[0]->type != GGML_TYPE_F32 || (node->src[1] && kind != LLAMA_NONLIN_SOFT_MAX && node->src[1]->type != GGML_TYPE_F32)) {
+        GGML_ABORT("dark-pouw: nonlinear op %s (%s) is not F32; the custodian service takes F32 only", node->name, ggml_op_desc(node));
+    }
+    if (kind == LLAMA_NONLIN_RMS_NORM) {
+        memcpy(&r.eps, node->op_params, sizeof(float));
+    } else if (kind == LLAMA_NONLIN_SWIGLU) {
+        memcpy(&r.swapped, (const int32_t *) node->op_params + 1, sizeof(int32_t)); // ggml_get_op_params_i32(node, 1)
+    } else if (kind == LLAMA_NONLIN_SOFT_MAX) {
+        memcpy(&r.scale, (const float *) node->op_params + 0, sizeof(float));
+        memcpy(&r.max_bias, (const float *) node->op_params + 1, sizeof(float));
+        if (r.max_bias != 0.0f || node->src[2]) {
+            GGML_ABORT("dark-pouw: SOFT_MAX %s with ALiBi or attention sinks is not implemented by the custodian service", node->name);
+        }
+    }
+    std::lock_guard<std::mutex> lk(S->mu);
+    nl_rec & slot = S->nl_recs[node];
+    slot = r;
+    return &slot;
+}
+
+double max_abs_diff(const std::vector<float> & a, const std::vector<float> & b, double * ref_abs) {
+    double m = 0, ra = 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        m = std::max(m, std::fabs((double) a[i] - (double) b[i]));
+        ra = std::max(ra, std::fabs((double) b[i]));
+    }
+    *ref_abs = std::max(*ref_abs, ra);
+    return m;
+}
+
+void nl_compute(ggml_tensor * dst, void * data, void *) {
+    std::lock_guard<std::mutex> lk(S->mu);
+    const nl_rec & r = *(const nl_rec *) data;
+    if (!S->dnl && !S->nonlin_profile) {
+        S->dnl = new dnl_client(S->nonlin_bin, S->nonlin_threads);
+    }
+    const int k = r.kind;
+    const bool prof = S->nonlin_profile;
+    const bool check = prof || (S->nonlin_check_every > 0 && S->nl_calls[k] % (uint64_t) S->nonlin_check_every == 0);
+    auto hist = [&](const std::vector<float> & v, int slot) {
+        for (float f : v) {
+            const double a = std::fabs((double) f);
+            S->prof_abs_max[k][slot] = std::max(S->prof_abs_max[k][slot], a);
+            if (slot == 0) {
+                int b = a < 1 ? 0 : std::min(7, 1 + (int) std::floor(std::log2(a)));
+                S->prof_hist[k][b]++;
+            }
+        }
+    };
+    S->nl_calls[k]++;
+    std::vector<float> y((size_t) ggml_nelements(dst)), ref;
+    if (k == LLAMA_NONLIN_RMS_NORM) {
+        const auto x = f32_rows(dst->src[0]);
+        const int64_t d = dst->src[0]->ne[0], rows = (int64_t) x.size() / d;
+        if (prof) {
+            hist(x, 0);
+            for (int64_t i = 0; i < rows; ++i) {
+                double amax = 0;
+                for (int64_t j = 0; j < d; ++j) amax = std::max(amax, (double) std::fabs(x[i * d + j]));
+                // e_c > e_x exactly when d eps 2^-2 e_x >= d / 2 with max |x 2^-e_x| in (1/2, 1]
+                S->prof_rms_ec_rows += amax * amax < 2.0 * r.eps;
+            }
+        } else {
+            S->dnl->rms_norm(x.data(), rows, d, r.eps, y.data());
+        }
+        if (check) {
+            ref.resize(x.size());
+            for (int64_t i = 0; i < rows; ++i) {
+                double ss = 0;
+                for (int64_t j = 0; j < d; ++j) ss += (double) x[i * d + j] * x[i * d + j];
+                const double inv = 1.0 / std::sqrt(ss / d + r.eps);
+                for (int64_t j = 0; j < d; ++j) ref[i * d + j] = (float) (x[i * d + j] * inv);
+            }
+        }
+    } else if (k == LLAMA_NONLIN_SILU) {
+        const auto g = f32_rows(dst->src[0]);
+        if (prof) {
+            hist(g, 0);
+        } else {
+            S->dnl->silu(g.data(), (int64_t) g.size(), y.data());
+        }
+        if (check) {
+            ref.resize(g.size());
+            for (size_t i = 0; i < g.size(); ++i) ref[i] = (float) (g[i] / (1.0 + std::exp(-(double) g[i])));
+        }
+    } else if (k == LLAMA_NONLIN_SWIGLU) {
+        const ggml_tensor * a = dst->src[0];
+        const ggml_tensor * b = dst->src[1];
+        const auto av = f32_rows(a);
+        const int64_t nc = dst->ne[0], nr = ggml_nrows(dst);
+        std::vector<float> g((size_t) (nr * nc)), u((size_t) (nr * nc));
+        if (b) {
+            const auto bv = f32_rows(b);
+            g = av;
+            u = bv;
+        } else {
+            // merged rows of 2 nc: silu half first unless swapped (ggml_compute_forward_swiglu_f32)
+            for (int64_t i = 0; i < nr; ++i)
+                for (int64_t j = 0; j < nc; ++j) {
+                    g[(size_t) (i * nc + j)] = av[(size_t) (i * 2 * nc + (r.swapped ? nc : 0) + j)];
+                    u[(size_t) (i * nc + j)] = av[(size_t) (i * 2 * nc + (r.swapped ? 0 : nc) + j)];
+                }
+        }
+        if (prof) {
+            hist(g, 0);
+            hist(u, 1);
+        } else {
+            S->dnl->swiglu(g.data(), u.data(), (int64_t) g.size(), y.data());
+        }
+        if (check) {
+            ref.resize(g.size());
+            for (size_t i = 0; i < g.size(); ++i) ref[i] = (float) (g[i] / (1.0 + std::exp(-(double) g[i])) * u[i]);
+        }
+    } else if (k == LLAMA_NONLIN_SOFT_MAX) {
+        const ggml_tensor * kq = dst->src[0];
+        const ggml_tensor * mk = dst->src[1];
+        const auto sv = f32_rows(kq);
+        const int64_t len = kq->ne[0];
+        std::vector<float> s(sv.size());
+        std::vector<uint8_t> masked(sv.size(), 0);
+        size_t o = 0;
+        for (int64_t i3 = 0; i3 < kq->ne[3]; ++i3)
+            for (int64_t i2 = 0; i2 < kq->ne[2]; ++i2)
+                for (int64_t i1 = 0; i1 < kq->ne[1]; ++i1) {
+                    const char * mrow = mk ? (const char *) mk->data + i1 * mk->nb[1] + (i2 % mk->ne[2]) * mk->nb[2] + (i3 % mk->ne[3]) * mk->nb[3] : nullptr;
+                    for (int64_t i0 = 0; i0 < len; ++i0, ++o) {
+                        float m = 0.0f;
+                        if (mrow) {
+                            m = mk->type == GGML_TYPE_F16 ? ggml_fp16_to_fp32(*(const ggml_fp16_t *) (mrow + i0 * mk->nb[0])) : *(const float *) (mrow + i0 * mk->nb[0]);
+                        }
+                        s[o] = sv[o] * r.scale + m;
+                        masked[o] = std::isinf(s[o]) && s[o] < 0;
+                    }
+                }
+        const int64_t rows = (int64_t) s.size() / len;
+        if (prof) {
+            std::vector<float> shifted;
+            for (int64_t i = 0; i < rows; ++i) {
+                double mx = -INFINITY;
+                for (int64_t j = 0; j < len; ++j) if (!masked[i * len + j]) mx = std::max(mx, (double) s[i * len + j]);
+                for (int64_t j = 0; j < len; ++j) if (!masked[i * len + j]) shifted.push_back((float) (s[i * len + j] - mx));
+            }
+            hist(shifted, 0);
+        } else {
+            S->dnl->soft_max(s.data(), masked.data(), rows, len, y.data());
+        }
+        if (check) {
+            ref.assign(s.size(), 0.0f);
+            for (int64_t i = 0; i < rows; ++i) {
+                double mx = -INFINITY, z = 0;
+                for (int64_t j = 0; j < len; ++j) if (!masked[i * len + j]) mx = std::max(mx, (double) s[i * len + j]);
+                for (int64_t j = 0; j < len; ++j) if (!masked[i * len + j]) z += std::exp(s[i * len + j] - mx);
+                for (int64_t j = 0; j < len; ++j) ref[i * len + j] = masked[i * len + j] ? 0.0f : (float) (std::exp(s[i * len + j] - mx) / z);
+            }
+        }
+    }
+    if (prof) {
+        put_f32_rows(dst, ref);
+        return;
+    }
+    if (check) {
+        S->nl_checks[k]++;
+        S->nl_err_max[k] = std::max(S->nl_err_max[k], max_abs_diff(y, ref, &S->nl_ref_abs_max[k]));
+    }
+    put_f32_rows(dst, y);
+}
+
+llama_nonlin_hook_i g_nl_hook;
 
 int env_int(const char * k, int def) {
     const char * v = getenv(k);
@@ -545,6 +797,17 @@ int env_int(const char * k, int def) {
 llama_mul_mat_hook_i g_hook;
 
 } // namespace
+
+// The nonlinear-op hook is installed only with DPW_NONLIN=1 (after llama_mul_mat_hook_register, which reads the env).
+extern "C" __attribute__((visibility("default"))) const llama_nonlin_hook_i * llama_nonlin_hook_register(void) {
+    if (!S || !S->nonlin) {
+        return nullptr;
+    }
+    g_nl_hook.prepare = nl_prepare;
+    g_nl_hook.compute = nl_compute;
+    g_nl_hook.user_data = nullptr;
+    return &g_nl_hook;
+}
 
 extern "C" __attribute__((visibility("default"))) const llama_mul_mat_hook_i * llama_mul_mat_hook_register(void) {
     if (!S) {
@@ -576,6 +839,17 @@ extern "C" __attribute__((visibility("default"))) const llama_mul_mat_hook_i * l
         S->target_bits = env_int("DPW_TARGET_BITS", 20);
         S->pad = env_int("DPW_PAD", SUB);
         S->cache_w8 = env_int("DPW_CACHE_W8", 0) != 0;
+        S->nonlin_profile = env_int("DPW_NONLIN_PROFILE", 0) != 0;
+        S->nonlin = env_int("DPW_NONLIN", 0) != 0 || S->nonlin_profile;
+        S->nonlin_threads = env_int("DPW_NONLIN_THREADS", 2);
+        S->nonlin_check_every = env_int("DPW_NONLIN_CHECK", 0);
+        if (S->nonlin && !S->nonlin_profile) {
+            const char * b = getenv("DPW_NONLIN_BIN");
+            if (!b) {
+                GGML_ABORT("dark-pouw: DPW_NONLIN=1 needs DPW_NONLIN_BIN (the dark_custodiand binary of the dark-pouw crate)");
+            }
+            S->nonlin_bin = b;
+        }
         if (const char * v = getenv("DPW_DENOISE")) {
             if (strcmp(v, "auto") == 0) S->denoise = denoise_path::automatic;
             else if (strcmp(v, "rank") == 0) S->denoise = denoise_path::rank;

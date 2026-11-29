@@ -1121,6 +1121,10 @@ struct llm_graph_amax_src1 {
     ggml_tensor * scale_s; // scale to undo on the matmul result, or nullptr
 };
 
+// Rewrite the RMS_NORM / SILU / SWIGLU / SOFT_MAX nodes of gf for the nonlinear-op hook (llama_set_nonlin_hook); no-op
+// without one.
+void llama_nonlin_rewrite(ggml_cgraph * gf);
+
 struct llm_graph_context {
     const llm_arch arch;
 
