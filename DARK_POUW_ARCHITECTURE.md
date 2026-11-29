@@ -5,7 +5,8 @@ This tree adds an opt-in Dark-PoUW path to llama.cpp for ternary (PTQ1_0) weight
 - `tools/dark-pouw/`: the miner library (CPU reference with NEON int8 `sdot`, Metal kernel and host driver), tests, a benchmark, and a dlopen-able mul_mat hook.
 - `include/llama.h`, `src/llama.cpp`, `src/llama-graph.cpp`: `llama_set_mul_mat_hook()` and the `LLAMA_MUL_MAT_HOOK_LIB` loader (57 lines). Without the hook nothing changes.
 
-Build with `cmake -B build -DGGML_METAL=ON -DLLAMA_DARK_POUW=ON && cmake --build build -j8`.
+Build with `cmake -B build -DGGML_METAL=ON -DLLAMA_DARK_POUW=ON && cmake --build build -j8` (Metal), or
+`-DGGML_VULKAN=ON -DLLAMA_DARK_POUW=ON` for the Vulkan miner (`dark-pouw-vulkan.cpp`, `dpw_mine.comp`; needs `glslc`).
 
 Measured numbers are in `results_dark_pouw_metal.json` and in section 8.
 
@@ -64,18 +65,19 @@ So the 5-plane `Q5 = 251*241*239*233*229` setting holds for |W| <= 1 only. The d
 
 1. int8 quantization of each activation row.
 2. Compact Matrix-LWE encryption, `D_LWE = min_secure_d_lwe(n_planes)` (3072 at the default 7 planes, see section 7), under three custodian key shares: `B = sum_p (A S_p + Delta m_p + E_p) mod Q` with additive message shares `m_p` and `e_p in {-1,0,1}`. A key encrypts at most 2^16 rows, then the custodians make a fresh one.
-3. The miner sees only `B` (uniform residues), commits, derives the header, mines every plane, denoises the `T` active rows.
-4. Custodian p computes its partial `G_p W` from its own `G_p = A S_p`. The client subtracts the three partials, runs CRT and rounds: `Z = X W_int` exactly.
+3. The miner sees only `B` (uniform residues), commits, derives the header, mines every plane, denoises the `T` active rows. The job has `M = ceil(T / 16) 16` rows (section 9.2).
+4. Custodian p computes its partial `G_p W` from its own `G_p = A S_p` and reduces it by CRT to a share of the phase mod `Q` (custodian 0 also adds the miner's output and the public rounding offset). The rotating-dealer joint rounding of the reference crate turns the three shares into `F_p61` shares of `Z = X W_int` (section 9.3). The client adds the three shares (`DPW_COMBINE=client`: the client subtracts the partials, runs CRT and rounds, as before).
 5. Optional Freivalds settlement of `Z = X W_int` over the integers, modulo `p61 = 2^61 - 2^54 + 1` and `M61 = 2^61 - 1` (3 probes each, hashed from the claim and the header root).
 6. `y = s_x * s_w * Z`.
 
-Environment knobs: `DPW_LAYERS`, `DPW_HEAD`, `DPW_L`, `DPW_D_LWE`, `DPW_SETTLE`, `DPW_CHECK`, `DPW_GPU`, `DPW_STATS`, `DPW_SEED` (see the header of `dark-pouw-hook.cpp`).
+Environment knobs: `DPW_LAYERS`, `DPW_HEAD`, `DPW_L`, `DPW_D_LWE`, `DPW_SETTLE`, `DPW_CHECK`, `DPW_GPU`, `DPW_STATS`, `DPW_SEED`, `DPW_PAD`, `DPW_COMBINE`, `DPW_DENOISE`, `DPW_CACHE_W8`, `DPW_VK_DEVICE` (see the header of `dark-pouw-hook.cpp`).
 
 ## 6. What each party learns
 
 - Miner: `B` planes, public `A` seed, weights, header. No activation in the clear.
 - Custodian p: its key share `S_p`, `G_p`, the miner output. Its partial alone does not decrypt.
-- Client: everything about its own activations. The final combine and rounding run at the client. The reference crate's joint rounding into 3PC shares (no single party sees `X W`) is not ported here.
+- Custodian p (3-party combine): its own phase share and its `F_p61` share of `Z`; as dealer of an entry, masked values only. No custodian reconstructs the phase `Delta Z + E W` or `Z`.
+- Client: everything about its own activations, and `Z` (the sum of the three shares), because the rest of the llama.cpp forward is cleartext at the client. With `DPW_COMBINE=client` it also sees the phase.
 
 ## 7. Caveats
 
@@ -91,7 +93,7 @@ Environment knobs: `DPW_LAYERS`, `DPW_HEAD`, `DPW_L`, `DPW_D_LWE`, `DPW_SETTLE`,
   | 9 | 70.5 | 4096 | 167.9 | 151.6 | 140.2 |
 
   Keygen refuses any `(D_LWE, n_planes)` below the table. `DPW_D_LWE=0` (the default) takes the table value per weight; a positive `DPW_D_LWE` is used for every weight and aborts at weight load if it is below the table for that weight's plane count; larger values are allowed. Encryption cost grows linearly in D; mining does not change. The 5-plane row is 125.9 bits quantum (0.265 beta).
-- Padding: the miner works on `M = ceil(T / 128) * 128` rows. A `T = 1` decode step costs the same as `T = 128`. That is why batched MTP verification gives close to its full acceptance gain under the dark path.
+- Padding: before section 9.2 the miner worked on `M = ceil(T / 128) * 128` rows, so a `T = 1` decode step cost the same as `T = 128`. Jobs now have `M = ceil(T / 16) 16` rows. At small `T` the denoise of the rank-`M` noise costs about as much as the useful product (`(A' - A) W` is `T x K x N`), so a dark matmul still has a large per-call cost and MTP verification keeps most of its gain (section 9.4).
 - Stacked-H cheater: with `A = B = 0` the miner can mine `H_{i,l} F_{R,j}` (depth 128, no weights, no denoise). Measured honest/cheater mining time is 1.3-1.8x on CPU. A cheater gets that much more tickets per second; the reference crate has the same attack.
 - Metal: written and emulator-checked, not executed on GPU hardware in this session (see section 8).
 
@@ -150,3 +152,59 @@ Fidelity: the dark output equals the stock greedy output for the first ~20 token
 
 - Metal GPU timings, TFLOPS and GB/s (see the note above).
 - x86 AVX2: the path builds for x86_64 with `-mavx2`, but this Mac has no Rosetta, so it has not been run.
+
+## 9. Vulkan miner, batch-aware tiles, 3-party combine (i9-12900 + RX 6750 XT)
+
+Machine: Intel Core i9-12900 (16 threads on the P-cores), AMD Radeon RX 6750 XT, Mesa RADV, Vulkan 1.4.313. Raw data and
+the run-by-run tables: the reference crate's `validation/results/bonsai27b_mtp_dark_gpu.json` and
+`notes/bonsai27b-mtp-dark-gpu.md`.
+
+### 9.1 Vulkan miner
+
+`dark-pouw-vulkan.cpp` drives `dpw_mine.comp` (the reference crate's shader, with row-tile variants added): weights
+resident in device memory, operands through a staging buffer, two submission slots so the CPU prepares plane `t + 1`
+while plane `t` mines. The hook compares the GPU transcript with `mine_plane_cpu` at the first plane of every job row
+count and aborts on a difference. `blk.0.ffn_gate` (5120 x 17408), one plane: 5.3 ms at `M = 128`, 3.1 ms at `M = 16`
+(CPU miner on the same box: 191 ms and 21 ms).
+
+### 9.2 Batch-aware row tiles
+
+`M = ceil(T / 16) 16` (`DPW_PAD=16`, default; `DPW_PAD=128` restores full row tiles). The last row tile may be short:
+its `E_L` block is the row-major prefix of the full block, only its rows are mined, hashed and committed, and the A-strip
+leaf index counts that tile's strips (`row_tiles`, `rows_in_tile`, `act_leaf_index`); for `M % 128 == 0` every formula is
+the old one. The reference crate has the same rule, and `llama-dark-pouw-test` matches the crate's vectors
+(`dpw_cpp_vectors`) at `M = 128, 48, 16`. Kernel variants `TM = 16, 32, 64, 128`. For few active rows the denoise is
+`C = C' - (sum_l P_l) F_R - (A' - A) W` (`n_out (R + K) N`), run for all planes in one pass over `W`, with
+`(A' - A) W` on the GPU as a W-only product of the same kernel.
+
+### 9.3 Three-party final combine
+
+`cmlwe_decrypt_3pc`: custodian shares of the phase mod `Q`, then the rotating-dealer joint rounding
+(`joint_round::round_entry`, a port of the crate's `JointRoundParams::round_entry` with the same dealer streams; equal on
+the crate's vectors) into `F_p61` shares of `Z`. Exact for `|e W| < Delta / 4`, so `choose_params_3pc` takes
+`Delta > 12 K L`; every Bonsai `K` stays at 7 planes (`Q = 2^55.1`, `D_LWE = 3072`, 157.0 / 141.6 bits). `test-cmlwe`:
+round trips at `K = 512, 5120, 17408`; #tooth: about half the entries wrong at `|e| = Delta / 2 - 1`; a corrupted
+custodian partial is rejected by the window check or the Freivalds settlement.
+
+### 9.4 Results, all 64 layers + head dark, Vulkan miner
+
+Prompt as in 8.3 (14 tokens), greedy. Dark: `-ngl 0 -t 16 -c 512` (the hook's custom op needs host-resident weights),
+`DPW_COMBINE=3pc`, `L = 127`, 7 planes, `D_LWE = 3072`. Stock: the same build without the hook.
+
+| Run | Per token | tok/s | MTP acceptance |
+|---|---:|---:|---:|
+| Stock Vulkan (`-ngl 99`), plain / MTP | 69.7 ms / 62.6 ms | 14.35 / 15.98 | 79.7% |
+| Stock CPU (`-ngl 0 -t 16`), plain / MTP | 400 ms / 374 ms | 2.50 / 2.68 | 77.4% |
+| Dark, 16-row jobs, GPU denoise, plain / MTP | 32.8 s / 15.7 s | 0.031 / 0.064 | 68.0% |
+| Dark, 16-row jobs, CPU denoise, plain / MTP | 42.7 s / 20.3 s | 0.023 / 0.049 | 68.0% |
+| Dark, 128-row jobs (`DPW_PAD=128 DPW_DENOISE=rank`), plain / MTP | 168.4 s / 71.5 s | 0.0059 / 0.014 | 60.0% |
+
+- The 128-row padding tax: 3.9x on plain decode and 3.5x with MTP (same binary).
+- MTP under the dark path: 2.09x. A `T = 4` verify call costs 106.9 ms against 83.4 ms for `T = 1`.
+- Every run: GPU transcript equal to the CPU miner, every settlement accepted, 0.80% mean / 3.1% max relative error
+  against the `f32` `PTQ1_0` product on the checked calls. The dark outputs are the stock greedy tokens.
+- Per call at `T = 4`: custodian encryption 21.8 ms, partials 19.6 ms, rounding 4.8 ms, miner prep 25.9 ms (CPU,
+  overlapped with mining), GPU wait 11.0 ms, denoise 12.8 ms, commitment 4.3 ms.
+
+The Metal numbers of section 8 are unchanged: the Metal kernel still mines full row tiles (`gpu_row_multiple` = 128, so
+the hook pads to 128 rows there), and it was not run on hardware.
