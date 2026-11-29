@@ -1,3 +1,15 @@
+> [!NOTE]
+> **This is `llama-dark-pouw`**, a fork of the PrismML llama.cpp line (branch `prism`) that adds **Dark-PoUW**: useful proof-of-work where miners run real model matmuls on encrypted activations. Miners mine without seeing the prompt, and their work is checked over the exact integers before anything is decrypted.
+>
+> The work lives on branch **`dark-pouw`**:
+> - `tools/dark-pouw/`: the fused PTQ1_0 Dark-PoUW miner (CPU/NEON, an emulated Metal kernel, a bench, and a result collector), plus a `LLAMA_MUL_MAT_HOOK_LIB` hook that routes every PTQ1_0 matmul through it. It is bit-exact with the Rust reference crate in [emberian/hfhss](https://github.com/emberian/hfhss) (`crates/dark-pouw`): root, noise, tickets, cheater detection and proofs.
+> - `DARK_POUW_ARCHITECTURE.md`: the design, the kernel's dataflow and the security parameters. The CMLWE dimension is coupled to the plane count: ≤5 planes → 2048, 6 → 2560, 7 → 3072, 8 → 3584, 9 → 4096.
+> - `results_dark_pouw_metal.json`: measurements on Ternary Bonsai 2.5 27B (PTQ1_0, with MTP). Dark MTP decoding reaches 76% draft acceptance and runs about 2.5× faster than dark plain decoding, CPU-only so far.
+>
+> Measured GPU mining (Vulkan, AMD RX 6750 XT) and the client-side verifier are documented at <https://emberian.github.io/hfhss/>.
+>
+> Everything below is the upstream README.
+
 # llama.cpp
 
 > [!IMPORTANT]
