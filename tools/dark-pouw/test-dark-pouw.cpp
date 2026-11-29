@@ -232,6 +232,10 @@ int main(int argc, char ** argv) {
                   !verify_tile_registered(hz, m, k, n, n_planes, pz, easy, w_reg, weight_opening(wz_tree, k, n, pz)),
               "registered-weight verifier rejects the cheater's proof");
         check(w_reg.admissible(), "the test weight is admissible (full-rank blocks)");
+        {
+            uint8_t d3[9] = {1, 0, 0, 0, 1, 0, 0, 0, 251};
+            check(rank_mod_p(d3, 3, 251) == 2, "rank_mod_p reduces entries: diag(1, 1, 251) has rank 2 mod 251");
+        }
         merkle wz_tree2;
         const registered_weight zreg = register_weight(wz, n_planes, &wz_tree2);
         check(zreg.min_block_rank == 0 && !zreg.admissible() &&

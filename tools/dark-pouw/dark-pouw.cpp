@@ -1471,7 +1471,10 @@ static size_t weight_leaf_index(int64_t k, int64_t n, int t, int bl, int bj, int
 }
 
 int rank_mod_p(const uint8_t * m, int r, uint32_t p) {
-    std::vector<uint32_t> a(m, m + (size_t) r * r);
+    std::vector<uint32_t> a((size_t) r * r);
+    for (size_t q = 0; q < a.size(); ++q) {
+        a[q] = m[q] % p;
+    }
     int rank = 0;
     for (int col = 0; col < r && rank < r; ++col) {
         int piv = -1;
@@ -1536,7 +1539,7 @@ registered_weight register_weight(const tern_weight & w, int n_planes, merkle * 
             ranks[(size_t) blk * n_planes + t] = rank_mod_p(m.data(), R, PRIMES[t]);
         }
     });
-    rw.min_block_rank = *std::min_element(ranks.begin(), ranks.end());
+    rw.min_block_rank = ranks.empty() ? 0 : *std::min_element(ranks.begin(), ranks.end());
     return rw;
 }
 
