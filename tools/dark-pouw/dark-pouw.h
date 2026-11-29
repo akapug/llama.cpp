@@ -61,11 +61,30 @@ struct ts {
 
 digest node_hash(const digest & l, const digest & r);
 
+// Binary Merkle tree over the leaves padded with zero digests to a power of two. Level l stores only the nodes that
+// are not pure padding; a node past the stored ones is the zero-subtree constant zero_node(l). The root and every
+// path are those of the fully materialized tree.
+struct merkle_suffix;
 struct merkle {
     std::vector<std::vector<digest>> levels;
+    int depth = 0; // log2 of the padded leaf count
     void build(std::vector<digest> leaves);
+    // Same tree for leaves = prefix ++ suffix leaves, reusing the suffix's cached levels 0 .. l for the largest
+    // l <= cached_levels with 2^l dividing prefix.size() (so no suffix node straddles the boundary).
+    void build_split(std::vector<digest> prefix, const merkle_suffix & suffix);
     digest root() const { return levels.back()[0]; }
+    digest node(int l, size_t i) const;
     std::vector<digest> path(size_t idx) const;
+};
+digest zero_node(int l);
+
+// Lower levels 0 .. cached_levels of the tree over one weight's leaves alone (zero-padded at the end, as they sit at
+// the end of every job's tree).
+struct merkle_suffix {
+    int cached_levels = 0;
+    size_t n_leaves = 0;
+    std::vector<std::vector<digest>> lv;
+    void build(const std::vector<digest> & leaves, int cached_levels);
 };
 bool merkle_verify(const digest & root, digest leaf, size_t idx, const std::vector<digest> & path);
 
@@ -155,6 +174,8 @@ struct job {
 
     // w_leaves: cached weight_leaves(*w, n_planes); computed here if empty
     void commit(const std::vector<digest> * w_leaves = nullptr);
+    // Same root and paths as commit(), with the weight leaves' lower tree levels taken from a per-weight cache.
+    void commit_cached(const merkle_suffix & w_tree);
     size_t leaf_idx_a(int t, int bi, int bl, int su) const;
     size_t leaf_idx_b(int t, int bl, int bj, int sv) const;
 };
@@ -174,6 +195,7 @@ struct plane_prep {
     noise nz;
     std::vector<uint8_t> a1; // A' = A + E_L E_R mod p, M x K
     std::vector<uint8_t> pl; // P_{.,l} = A'_{.,l} F_{L,l} mod p, M x K
+    double noise_ms = 0;     // header noise (E_L, E_R, F_L, F_R with the GL_r rejection) inside prepare_plane
 };
 plane_prep prepare_plane(const job & jb, const header & h, int t);
 

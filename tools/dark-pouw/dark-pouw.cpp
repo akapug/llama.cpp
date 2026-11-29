@@ -161,26 +161,87 @@ digest node_hash(const digest & l, const digest & r) {
     return h.digest_out();
 }
 
-void merkle::build(std::vector<digest> leaves) {
-    size_t n = 1;
-    while (n < leaves.size()) {
-        n <<= 1;
+digest zero_node(int l) {
+    static std::mutex mu;
+    static std::vector<digest> z{digest{}};
+    std::lock_guard<std::mutex> lk(mu);
+    while ((int) z.size() <= l) {
+        z.push_back(node_hash(z.back(), z.back()));
     }
-    leaves.resize(n, digest{});
+    return z[(size_t) l];
+}
+
+digest merkle::node(int l, size_t i) const {
+    return i < levels[(size_t) l].size() ? levels[(size_t) l][i] : zero_node(l);
+}
+
+// next level from the stored nodes of level l (a missing right child is the zero subtree of level l)
+static std::vector<digest> merkle_up(const std::vector<digest> & prev, int l) {
+    std::vector<digest> next((prev.size() + 1) / 2);
+    const digest z = zero_node(l);
+    parallel_for((int64_t) next.size(), [&](int64_t i) {
+        next[i] = node_hash(prev[2 * i], 2 * i + 1 < (int64_t) prev.size() ? prev[2 * i + 1] : z);
+    });
+    return next;
+}
+
+void merkle::build(std::vector<digest> leaves) {
+    depth = 0;
+    while ((size_t) 1 << depth < leaves.size()) {
+        ++depth;
+    }
+    if (leaves.empty()) {
+        leaves.push_back(digest{});
+    }
     levels.clear();
     levels.push_back(std::move(leaves));
-    while (levels.back().size() > 1) {
-        const auto & prev = levels.back();
-        std::vector<digest> next(prev.size() / 2);
-        parallel_for((int64_t) next.size(), [&](int64_t i) { next[i] = node_hash(prev[2 * i], prev[2 * i + 1]); });
-        levels.push_back(std::move(next));
+    for (int l = 0; l < depth; ++l) {
+        levels.push_back(merkle_up(levels.back(), l));
+    }
+}
+
+void merkle_suffix::build(const std::vector<digest> & leaves, int cl) {
+    cached_levels = cl;
+    n_leaves = leaves.size();
+    lv.clear();
+    lv.push_back(leaves);
+    for (int l = 0; l < cl; ++l) {
+        lv.push_back(merkle_up(lv.back(), l));
+    }
+}
+
+void merkle::build_split(std::vector<digest> prefix, const merkle_suffix & sfx) {
+    const size_t np = prefix.size(), total = np + sfx.n_leaves;
+    depth = 0;
+    while ((size_t) 1 << depth < total) {
+        ++depth;
+    }
+    // cached levels usable: suffix nodes of level l line up with the full tree's when 2^l divides the prefix length
+    int cl = std::min(sfx.cached_levels, depth);
+    while (cl > 0 && np % ((size_t) 1 << cl) != 0) {
+        --cl;
+    }
+    levels.clear();
+    std::vector<digest> cur = std::move(prefix);
+    for (int l = 0; l <= cl; ++l) {
+        if (l > 0) {
+            cur = merkle_up(cur, l - 1); // prefix nodes pair among themselves (np is a multiple of 2^cl)
+        }
+        std::vector<digest> lvl;
+        lvl.reserve(cur.size() + sfx.lv[(size_t) l].size());
+        lvl.insert(lvl.end(), cur.begin(), cur.end());
+        lvl.insert(lvl.end(), sfx.lv[(size_t) l].begin(), sfx.lv[(size_t) l].end());
+        levels.push_back(std::move(lvl));
+    }
+    for (int l = cl; l < depth; ++l) {
+        levels.push_back(merkle_up(levels.back(), l));
     }
 }
 
 std::vector<digest> merkle::path(size_t idx) const {
     std::vector<digest> out;
-    for (size_t l = 0; l + 1 < levels.size(); ++l) {
-        out.push_back(levels[l][idx ^ 1]);
+    for (int l = 0; l < depth; ++l) {
+        out.push_back(node(l, idx ^ 1));
         idx >>= 1;
     }
     return out;
@@ -212,13 +273,9 @@ void header::ticket_midstate(uint64_t st[25]) const {
 }
 
 bool is_invertible(const uint8_t * m, int r, uint32_t p) {
-    // entries stay in [0, p); x + f * y < p^2 < 2^16 is reduced with a 32-bit Barrett step
-    const uint32_t mu = (uint32_t) ((1ull << 32) / p);
-    auto red = [&](uint32_t x) {
-        uint32_t q = (uint32_t) (((uint64_t) x * mu) >> 32);
-        uint32_t v = x - q * p;
-        return v >= p ? v - p : v;
-    };
+    // entries stay in [0, p); x = a + f b < p + (p - 1)^2 < 2^16. With mu = floor(2^16 / p), 2^16 - p mu < p, so
+    // floor(x mu / 2^16) is floor(x / p) or one less: one conditional subtract, all in 32-bit lanes (vectorizes).
+    const uint32_t mu = (uint32_t) ((1u << 16) / p);
     std::vector<uint16_t> a(m, m + (size_t) r * r);
     for (int col = 0; col < r; ++col) {
         int piv = -1;
@@ -243,16 +300,21 @@ bool is_invertible(const uint8_t * m, int r, uint32_t p) {
                 inv = inv * b % p;
             }
         }
-        const uint16_t * prow = &a[(size_t) col * r];
+        // pivot row copied out so the row updates below do not alias it (lets the compiler vectorize them)
+        std::vector<uint16_t> prow_buf(&a[(size_t) col * r], &a[(size_t) col * r] + r);
+        const uint16_t * __restrict prow = prow_buf.data();
         for (int row = col + 1; row < r; ++row) {
-            uint16_t * rr = &a[(size_t) row * r];
+            uint16_t * __restrict rr = &a[(size_t) row * r];
             const uint32_t e = rr[col];
             if (e == 0) {
                 continue;
             }
             const uint32_t f = (p - e) * inv % p;
             for (int k = col + 1; k < r; ++k) {
-                rr[k] = (uint16_t) red(rr[k] + f * prow[k]);
+                const uint32_t x = (uint32_t) rr[k] + f * (uint32_t) prow[k];
+                uint32_t v = x - ((x * mu) >> 16) * p;
+                v -= v >= p ? p : 0;
+                rr[k] = (uint16_t) v;
             }
         }
     }
@@ -523,6 +585,11 @@ size_t job::leaf_idx_b(int t, int bl, int bj, int sv) const {
     return (size_t) (n_planes * (m / SUB) * (k / R) + t * (k / R) * (n / SUB) + ((int64_t) bl * (n / R) + bj) * subs + sv);
 }
 
+void job::commit_cached(const merkle_suffix & w_tree) {
+    GGML_ASSERT(m > 0 && m % SUB == 0 && k % R == 0 && n % R == 0);
+    tree.build_split(act_leaves(a, m, k), w_tree);
+}
+
 void job::commit(const std::vector<digest> * w_leaves) {
     GGML_ASSERT(m > 0 && m % SUB == 0 && k % R == 0 && n % R == 0);
     std::vector<digest> leaves = act_leaves(a, m, k);
@@ -721,7 +788,9 @@ plane_prep prepare_plane(const job & jb, const header & h, int t) {
     const uint32_t p = PRIMES[t];
     const int64_t m = jb.m, k = jb.k, n = jb.n;
     plane_prep pp;
+    const double t0 = now_ms();
     pp.nz = sample_noise(h, t, m, k, n, p);
+    pp.noise_ms = now_ms() - t0;
 
     // A' = A + E_L E_R
     pp.a1.resize((size_t) m * k);

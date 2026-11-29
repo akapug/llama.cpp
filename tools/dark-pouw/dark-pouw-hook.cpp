@@ -45,7 +45,7 @@ namespace {
 struct weight_entry {
     tern_weight w;
     cipher_params cp{};
-    std::vector<digest> leaves;
+    merkle_suffix wtree; // the weight strips' leaves and their tree levels 1..3, reused by every job's commitment
     double setup_ms = 0;
 #ifdef DPW_HAVE_GPU
     gpu_weight * gw = nullptr;
@@ -165,7 +165,7 @@ weight_entry & get_weight(const ggml_tensor * w) {
             GGML_ABORT("dark-pouw: weight K=%lld L=%d needs %d planes: %s (DPW_D_LWE)", (long long) e.w.k, S->L, e.cp.n_planes, why.c_str());
         }
     }
-    e.leaves = weight_leaves(e.w, e.cp.n_planes);
+    e.wtree.build(weight_leaves(e.w, e.cp.n_planes), 3);
 #ifdef DPW_HAVE_GPU
     if (S->g) {
         e.gw = gpu_weight_upload(S->g, e.w);
@@ -236,7 +236,7 @@ void compute(ggml_tensor * dst, const ggml_tensor * wt, const ggml_tensor * xt, 
         jb.a[t].assign((size_t) (M * K), 0);
         std::copy(ct.b[t].begin(), ct.b[t].end(), jb.a[t].begin());
     }
-    jb.commit(&we.leaves);
+    jb.commit_cached(we.wtree);
     header h;
     h.sigma = S->chain;
     h.eta = call;

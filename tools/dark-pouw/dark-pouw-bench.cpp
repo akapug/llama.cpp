@@ -191,6 +191,8 @@ int main(int argc, char ** argv) {
         const cipher_params cp = choose_params(K, L);
         t0 = now_ms();
         const std::vector<digest> wl = weight_leaves(lw.w, cp.n_planes);
+        merkle_suffix wtree;
+        wtree.build(wl, 3);
         const double t_wleaves = now_ms() - t0;
         printf("\n%s  K=%lld N=%lld  L=%d -> %d planes (Q=%llu, delta=%llu)  weight leaves %.0f ms (cached per weight)\n", name.c_str(), (long long) K,
                (long long) N, L, cp.n_planes, (unsigned long long) cp.q, (unsigned long long) cp.delta, t_wleaves);
@@ -209,7 +211,15 @@ int main(int argc, char ** argv) {
             }
             t0 = now_ms();
             jb.commit(&wl);
+            const double t_commit_full = now_ms() - t0;
+            const digest root_full = jb.tree.root();
+            t0 = now_ms();
+            jb.commit_cached(wtree);
             const double t_commit = now_ms() - t0;
+            if (jb.tree.root() != root_full) {
+                fprintf(stderr, "cached-suffix Merkle root differs from the full build\n");
+                return 1;
+            }
             header h;
             h.sigma.fill(0x5a);
             h.eta = (uint64_t) T;
@@ -221,7 +231,7 @@ int main(int argc, char ** argv) {
             const double wbytes = (double) N * (K / R) * PTQ1_BLOCK_BYTES;
 
             double s_prep = 0, s_cpu = 0, s_cpu_nh = 0, s_gpu = 0, s_gpu_nh = 0, s_gpu_wall = 0, s_den = 0;
-            double s_cheat_cpu = 0, s_cheat_gpu = 0, s_den_rank = 0, s_den_rows = 0;
+            double s_cheat_cpu = 0, s_cheat_gpu = 0, s_den_rank = 0, s_den_rows = 0, s_noise = 0;
             bool denoise_paths_agree = false, cheat_gpu_ran = false;
             bool gpu_match = true, cheat_match = true;
             int gpu_planes = 0;
@@ -232,6 +242,7 @@ int main(int argc, char ** argv) {
                 t0 = now_ms();
                 plane_prep pp = prepare_plane(jb, h, t);
                 s_prep += now_ms() - t0;
+                s_noise += pp.noise_ms;
                 std::vector<uint8_t> c_cpu;
                 mine_stats st_cpu;
                 std::vector<mine_stats> tiles_cpu;
@@ -342,8 +353,8 @@ int main(int argc, char ** argv) {
             const double bare_gpu = be_gpu ? bare_gemm_ms(be_gpu, lw, T, reps) : 0.0;
 
             auto tops = [&](double ops, double ms) { return ms > 0 ? ops / (ms * 1e9) : 0.0; };
-            printf("  T=%5lld M=%5lld | commit %.1f ms | per plane: prep %.1f  cpu mine %.1f (nohash %.1f)  gpu mine %s  denoise %.1f ms | bare ggml cpu %.2f ms%s\n",
-                   (long long) T, (long long) M, t_commit, s_prep / np, cpu ? s_cpu / np : 0.0, s_cpu_nh,
+            printf("  T=%5lld M=%5lld | commit %.1f ms (uncached %.1f) | per plane: prep %.1f  cpu mine %.1f (nohash %.1f)  gpu mine %s  denoise %.1f ms | bare ggml cpu %.2f ms%s\n",
+                   (long long) T, (long long) M, t_commit, t_commit_full, s_prep / np, cpu ? s_cpu / np : 0.0, s_cpu_nh,
                    gpu_planes ? (std::to_string(s_gpu / gpu_planes) + " (nohash " + std::to_string(s_gpu_nh) + ")" + (gpu_match ? " MATCH" : " MISMATCH")).c_str() : "n/a",
                    s_den / np, bare_cpu, be_gpu ? (", stock gpu " + std::to_string(bare_gpu) + " ms").c_str() : "");
             if (cpu) {
@@ -351,6 +362,7 @@ int main(int argc, char ** argv) {
                        tops(2 * kernel_macs, s_cpu / np), s_cpu_nh > 0 ? 100.0 * (s_cpu / np - s_cpu_nh) / s_cpu_nh : 0.0, s_cheat_cpu,
                        s_cheat_cpu > 0 ? (s_cpu / np) / s_cheat_cpu : 0.0);
             }
+            printf("           prep: header noise %.1f ms of %.1f per plane\n", s_noise / np, s_prep / np);
             printf("           denoise rank-2R path %.1f ms, n_out-row path %.1f ms, %s\n", s_den_rank, s_den_rows, denoise_paths_agree ? "identical" : "DIFFER");
             printf("           best ticket %llu at (%u,%u,%u,%u,%u) winners %llu / %llu sub-tiles; proof %zu B %s\n", (unsigned long long) st0.best, st0.bi,
                    st0.bl, st0.bj, st0.su, st0.sv, (unsigned long long) st0.winners, (unsigned long long) st0.subtiles, proof_bytes, proof_ok ? "verifies" : "FAILS");
@@ -358,8 +370,8 @@ int main(int argc, char ** argv) {
             js << (first ? "" : ",\n") << "    {\"tensor\": \"" << name << "\", \"K\": " << K << ", \"N\": " << N << ", \"T\": " << T << ", \"M_pad\": " << M
                << ", \"n_planes\": " << cp.n_planes << ", \"planes_measured\": " << np << ", \"Q\": " << cp.q << ", \"delta\": " << cp.delta
                << ",\n     \"weight_bytes\": " << (size_t) wbytes << ", \"useful_ops_per_plane\": " << useful_ops << ", \"kernel_int_macs_per_plane\": " << kernel_macs
-               << ",\n     \"ms\": {\"scales\": " << t_scales << ", \"weight_leaves_once\": " << t_wleaves << ", \"commit\": " << t_commit
-               << ", \"prep_per_plane\": " << s_prep / np << ", \"cpu_mine_per_plane\": " << (cpu ? s_cpu / np : 0.0) << ", \"cpu_mine_nohash\": " << s_cpu_nh
+               << ",\n     \"ms\": {\"scales\": " << t_scales << ", \"weight_leaves_once\": " << t_wleaves << ", \"commit\": " << t_commit << ", \"commit_uncached\": " << t_commit_full
+               << ", \"prep_per_plane\": " << s_prep / np << ", \"prep_noise_per_plane\": " << s_noise / np << ", \"cpu_mine_per_plane\": " << (cpu ? s_cpu / np : 0.0) << ", \"cpu_mine_nohash\": " << s_cpu_nh
                << ", \"gpu_mine_per_plane\": " << (gpu_planes ? s_gpu / gpu_planes : 0.0) << ", \"gpu_mine_wall_per_plane\": " << (gpu_planes ? s_gpu_wall / gpu_planes : 0.0)
                << ", \"gpu_mine_nohash\": " << s_gpu_nh << ", \"denoise_per_plane\": " << s_den / np << ", \"cheater_cpu\": " << s_cheat_cpu
                << ", \"cheater_gpu\": " << s_cheat_gpu << ", \"bare_ggml_cpu\": " << bare_cpu << ", \"bare_ggml_gpu\": " << bare_gpu << "}"

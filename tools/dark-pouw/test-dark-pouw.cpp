@@ -82,6 +82,17 @@ int main(int argc, char ** argv) {
     const std::string root_hex = hex(h.root.data(), 32);
     printf("root %s\n", root_hex.c_str());
     check(js.find(root_hex) != std::string::npos, "Merkle root == crate");
+    {
+        // the cached-suffix build (weight leaves' lower levels reused) gives the same root and the same paths
+        job jc = jb;
+        merkle_suffix wt;
+        wt.build(weight_leaves(w, n_planes), 3);
+        jc.commit_cached(wt);
+        bool same_paths = jc.tree.root() == jb.tree.root();
+        const size_t n_leaves = jb.tree.levels[0].size();
+        for (size_t q = 0; same_paths && q < n_leaves; q += 7) same_paths = jc.tree.path(q) == jb.tree.path(q);
+        check(same_paths, "cached-suffix Merkle build: same root and paths as the full build");
+    }
 
     const uint64_t target = UINT64_MAX / 64;
     size_t at = 0;
@@ -103,6 +114,13 @@ int main(int argc, char ** argv) {
         }
         check(exact, "denoised C == A*B mod p");
         check(po.st.best == json_u64(js, at, "best"), "best ticket == crate");
+        {
+            const size_t ba = js.find("\"best_at\":[", at) + 11;
+            unsigned bi = 0, bl = 0, bj = 0, su = 0, sv = 0;
+            sscanf(js.c_str() + ba, "%u,%u,%u,%u,%u", &bi, &bl, &bj, &su, &sv);
+            check(po.st.bi == bi && po.st.bl == bl && po.st.bj == bj && po.st.su == su && po.st.sv == sv, "best ticket coordinates == crate");
+            check(po.st.subtiles == json_u64(js, at, "subtiles"), "sub-tile count == crate");
+        }
         check(po.st.winners == json_u64(js, at, "winners"), "winner count == crate");
         printf("  best=%llu at (%u,%u,%u,%u,%u) winners=%llu subtiles=%llu  [prep %.1f mine %.1f denoise %.1f ms]\n",
                (unsigned long long) po.st.best, po.st.bi, po.st.bl, po.st.bj, po.st.su, po.st.sv,
@@ -120,6 +138,32 @@ int main(int argc, char ** argv) {
         bad.a_strip[3] = (uint8_t) ((bad.a_strip[3] + 1) % PRIMES[t]);
         check(!verify_tile(h, m, k, n, n_planes, bad, po.st.best + 1), "tampered proof rejected");
         printf("  proof %zu bytes\n", pf.bytes());
+    }
+    // joint rounding vectors: (u0, u1, u2) -> the three F_p61 shares, same dealer streams as the crate
+    {
+        const size_t jat = js.find("\"jr\":");
+        const uint64_t q = json_u64(js, jat, "q"), mb = json_u64(js, jat, "m_bias");
+        const uint32_t db = (uint32_t) json_u64(js, jat, "delta_bits");
+        const size_t sat = js.find("\"mask_seed\":\"", jat) + 13;
+        digest seed{};
+        for (int i = 0; i < 32; ++i) seed[i] = (uint8_t) strtoul(js.substr(sat + 2 * i, 2).c_str(), nullptr, 16);
+        const joint_round jr(q, db, mb);
+        size_t e = js.find("\"entries\":[", jat) + 11;
+        int n = 0, bad = 0;
+        field_stream stq, stp;
+        for (;; ++n) {
+            e = js.find('[', e);
+            if (e == std::string::npos) break;
+            unsigned long long v[6];
+            if (sscanf(js.c_str() + e, "[%llu,%llu,%llu,%llu,%llu,%llu]", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5]) != 6) break;
+            if (n % 64 == 0) joint_round_streams(seed, (uint64_t) (n / 64), stq, stp);
+            const uint64_t u[3] = {v[0], v[1], v[2]};
+            const auto o = jr.round_entry((size_t) n, u, stq, stp);
+            bad += o[0] != v[3] || o[1] != v[4] || o[2] != v[5];
+            e += 1;
+        }
+        printf("joint rounding: %d entries, %d mismatches\n", n, bad);
+        check(n > 0 && bad == 0, "joint rounding shares == crate JointRoundParams::round_entry");
     }
     printf("%s (%d failures)\n", fails ? "FAILED" : "ALL OK", fails);
     return fails ? 1 : 0;
