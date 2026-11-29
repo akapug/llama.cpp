@@ -94,7 +94,7 @@ Environment knobs: `DPW_LAYERS`, `DPW_HEAD`, `DPW_L`, `DPW_D_LWE`, `DPW_SETTLE`,
 
   Keygen refuses any `(D_LWE, n_planes)` below the table. `DPW_D_LWE=0` (the default) takes the table value per weight; a positive `DPW_D_LWE` is used for every weight and aborts at weight load if it is below the table for that weight's plane count; larger values are allowed. Encryption cost grows linearly in D; mining does not change. The 5-plane row is 125.9 bits quantum (0.265 beta).
 - Padding: before section 9.2 the miner worked on `M = ceil(T / 128) * 128` rows, so a `T = 1` decode step cost the same as `T = 128`. Jobs now have `M = ceil(T / 16) 16` rows. At small `T` the denoise of the rank-`M` noise costs about as much as the useful product (`(A' - A) W` is `T x K x N`), so a dark matmul still has a large per-call cost and MTP verification keeps most of its gain (section 9.4).
-- Stacked-H cheater: with `A = B = 0` the miner can mine `H_{i,l} F_{R,j}` (depth 128, no weights, no denoise). Measured honest/cheater mining time is 1.3-1.8x on CPU. A cheater gets that much more tickets per second; the reference crate has the same attack.
+- Stacked-H cheater: on a job of its own with `A = B = 0`, a miner can mine `H_{i,l} F_{R,j}` (depth 128, no weights, no denoise). On such unbound jobs, honest/cheater mining time measured 1.3-1.8x on CPU (the `cheater` column of 8.1). Its proofs are now invalid. `verify_tile_registered` requires the winning weight strip to open against the registered weight's root (`register_weight`, the same root as the reference crate's `weight_binding::WeightTree`). It also requires the record to be admissible: every `128 x 128` block of the weight must have rank at least `128 - 8` modulo every plane prime, which rules out zero and low-rank blocks. With `B` the registered weight every valid tile is `A' W + (A' F_L) F_R`, the computation this miner already does. `test-dark-pouw` checks that the cheater's zero-job proof passes `verify_tile` and fails `verify_tile_registered`. This removes the shortcut; it is not a lower bound on computing the tiles.
 - Metal: written and emulator-checked, not executed on GPU hardware in this session (see section 8).
 
 ## 8. Results
@@ -104,6 +104,8 @@ Machine: Apple M2 Max (12 CPU cores), `Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf`, 
 **Metal GPU numbers: none.** The session that produced these results ran in a process context that cannot reach `MTLCompilerService` (XPC lookup error 141). No Metal library can be built there; stock llama.cpp also fails to start its Metal backend there. All numbers below are CPU. `tools/dark-pouw/run-metal.sh model.gguf` produces the GPU set from a normal Terminal session. It reports GPU numbers only when the GPU transcript equals the CPU reference.
 
 ### 8.1 Kernel, real `blk.0` weights, one plane (CPU, NEON `sdot`, 12 threads)
+
+`cheater` is the stacked-H miner on its own `A = B = 0` job, measured before weight binding; under `verify_tile_registered` its tickets are not valid.
 
 | tensor (K x N) | T | fused mine | no hash | hash overhead | stock ggml PTQ1_0 GEMM | cheater | honest/cheater |
 |---|---|---|---|---|---|---|---|
