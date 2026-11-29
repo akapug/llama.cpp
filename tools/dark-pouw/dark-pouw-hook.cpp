@@ -63,6 +63,9 @@ struct phase_sum {
 
 struct bucket {
     int64_t calls = 0, rows = 0, planes = 0;
+    // bytes on the wire if the parties were separate machines: ciphertext residues to the miner (n_planes T K), the
+    // miner's denoised residues back (n_planes T N), and the custodians' F_p61 shares to the client (3 T N 8)
+    double bytes_to_miner = 0, bytes_from_miner = 0, bytes_shares = 0;
     double useful_ops = 0;
     phase_sum ms;
 };
@@ -258,11 +261,28 @@ void compute(ggml_tensor * dst, const ggml_tensor * wt, const ggml_tensor * xt, 
     const bool fused_denoise = (T + 3) / 4 * 4 < R;
     std::vector<plane_prep> pps(fused_denoise ? (size_t) cp.n_planes : 0);
     std::vector<std::vector<uint8_t>> c_primes(fused_denoise ? (size_t) cp.n_planes : 0);
-    for (int t = 0; t < cp.n_planes; ++t) {
+    // Planes in order; with an asynchronous GPU driver plane t + 1's noise and operands are prepared on the CPU while
+    // plane t mines (ms.prep is CPU time, ms.mine the time spent submitting and waiting for the GPU).
+#ifdef DPW_HAVE_GPU
+    const bool overlap = S->g && gpu_async(S->g);
+#else
+    const bool overlap = false;
+#endif
+    plane_prep next;
+    if (overlap) {
         t0 = now_ms();
-        plane_prep pp = prepare_plane(jb, h, t);
+        next = prepare_plane(jb, h, 0);
         ms.prep += now_ms() - t0;
-        t0 = now_ms();
+    }
+    for (int t = 0; t < cp.n_planes; ++t) {
+        plane_prep pp;
+        if (overlap) {
+            pp = std::move(next);
+        } else {
+            t0 = now_ms();
+            pp = prepare_plane(jb, h, t);
+            ms.prep += now_ms() - t0;
+        }
         std::vector<uint8_t> c_prime;
         mine_stats st;
         bool done = false;
@@ -271,7 +291,21 @@ void compute(ggml_tensor * dst, const ggml_tensor * wt, const ggml_tensor * xt, 
             gpu_run run;
             std::string err;
             std::vector<mine_stats> tiles_gpu;
-            done = gpu_mine_plane(S->g, we.gw, M, K, N, t, h, pp.a1.data(), pp.pl.data(), pp.nz.fr.data(), target, GPU_HASH, T, c_prime, st, &tiles_gpu, run, err);
+            t0 = now_ms();
+            if (overlap) {
+                done = gpu_mine_plane_begin(S->g, t & 1, we.gw, M, K, N, t, h, pp.a1.data(), pp.pl.data(), pp.nz.fr.data(), target, GPU_HASH, T, err);
+                ms.mine += now_ms() - t0;
+                if (done && t + 1 < cp.n_planes) {
+                    const double tp = now_ms();
+                    next = prepare_plane(jb, h, t + 1);
+                    ms.prep += now_ms() - tp;
+                }
+                t0 = now_ms();
+                done = done && gpu_mine_plane_end(S->g, t & 1, c_prime, st, &tiles_gpu, run, err);
+            } else {
+                done = gpu_mine_plane(S->g, we.gw, M, K, N, t, h, pp.a1.data(), pp.pl.data(), pp.nz.fr.data(), target, GPU_HASH, T, c_prime, st, &tiles_gpu, run, err);
+            }
+            ms.mine += now_ms() - t0;
             if (!done) {
                 GGML_ABORT("dark-pouw: GPU miner failed on %s (M=%lld): %s (DPW_GPU=0 runs the CPU miner)", wt->name, (long long) M, err.c_str());
             }
@@ -300,9 +334,10 @@ void compute(ggml_tensor * dst, const ggml_tensor * wt, const ggml_tensor * xt, 
         }
 #endif
         if (!done) {
+            t0 = now_ms();
             mine_plane_cpu(jb, h, t, pp, target, transcript::product_tile, true, T, c_prime, st);
+            ms.mine += now_ms() - t0;
         }
-        ms.mine += now_ms() - t0;
         if (fused_denoise) {
             pps[(size_t) t] = std::move(pp);
             c_primes[(size_t) t] = std::move(c_prime);
@@ -392,6 +427,9 @@ void compute(ggml_tensor * dst, const ggml_tensor * wt, const ggml_tensor * xt, 
 
     const double ops = 2.0 * (double) T * K * N;
     for (bucket * b : {&S->by_t[T], &S->by_kind[kind_of(wt->name)]}) {
+        b->bytes_to_miner += (double) cp.n_planes * T * K;
+        b->bytes_from_miner += (double) cp.n_planes * T * N;
+        b->bytes_shares += S->combine_3pc ? 3.0 * T * N * 8 : 0.0;
         b->calls++;
         b->rows += T;
         b->planes += cp.n_planes;
@@ -426,6 +464,7 @@ void write_stats() {
     for (const auto & kv : S->by_t) {
         const bucket & b = kv.second;
         js << (first ? "\n" : ",\n") << "    \"" << kv.first << "\": {\"calls\": " << b.calls << ", \"rows\": " << b.rows << ", \"useful_gops\": " << b.useful_ops / 1e9
+           << ", \"bytes_to_miner\": " << b.bytes_to_miner << ", \"bytes_from_miner\": " << b.bytes_from_miner << ", \"bytes_shares_to_client\": " << b.bytes_shares
            << ", \"ms\": " << phases(b.ms) << "}";
         first = false;
     }
@@ -448,6 +487,7 @@ void write_stats() {
     for (const auto & kv : S->by_kind) {
         const bucket & b = kv.second;
         js << (first ? "\n" : ",\n") << "    \"" << kv.first << "\": {\"calls\": " << b.calls << ", \"rows\": " << b.rows << ", \"useful_gops\": " << b.useful_ops / 1e9
+           << ", \"bytes_to_miner\": " << b.bytes_to_miner << ", \"bytes_from_miner\": " << b.bytes_from_miner << ", \"bytes_shares_to_client\": " << b.bytes_shares
            << ", \"ms\": " << phases(b.ms) << "}";
         first = false;
     }

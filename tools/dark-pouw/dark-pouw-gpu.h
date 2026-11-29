@@ -35,4 +35,13 @@ bool gpu_mine_plane(gpu_ctx * ctx, gpu_weight * gw, int64_t m, int64_t k, int64_
                     const uint8_t * a1, const uint8_t * pl, const uint8_t * fr, uint64_t target, int flags, int64_t n_out,
                     std::vector<uint8_t> & c_prime, mine_stats & st, std::vector<mine_stats> * per_tile, gpu_run & run, std::string & err);
 
+// Asynchronous form (gpu_async true): begin uploads and submits plane t on slot 0 or 1 and returns; end waits for that
+// slot and returns what gpu_mine_plane would. Lets the host prepare the next plane while one mines. Metal: synchronous
+// only (gpu_async false; begin/end refuse).
+bool gpu_async(const gpu_ctx * ctx);
+bool gpu_mine_plane_begin(gpu_ctx * ctx, int slot, gpu_weight * gw, int64_t m, int64_t k, int64_t n, int t, const header & h,
+                          const uint8_t * a1, const uint8_t * pl, const uint8_t * fr, uint64_t target, int flags, int64_t n_out, std::string & err);
+bool gpu_mine_plane_end(gpu_ctx * ctx, int slot, std::vector<uint8_t> & c_prime, mine_stats & st, std::vector<mine_stats> * per_tile, gpu_run & run,
+                        std::string & err);
+
 } // namespace dpw

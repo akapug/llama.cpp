@@ -272,6 +272,38 @@ void header::ticket_midstate(uint64_t st[25]) const {
     keccak_p12(st);
 }
 
+// rr[k] = (rr[k] + f prow[k]) mod p for k < len; all values < p <= 251, so x = rr + f prow < 2^16 and with
+// mu = floor(2^16 / p) (2^16 - p mu < p) the quotient estimate (x mu) >> 16 is floor(x / p) or one less.
+static inline void row_axpy_mod(uint16_t * __restrict rr, const uint16_t * __restrict prow, uint32_t f, int len, uint32_t p, uint32_t mu) {
+    int k = 0;
+#if defined(__AVX2__)
+    const __m256i vf = _mm256_set1_epi16((short) f), vp = _mm256_set1_epi16((short) p), vmu = _mm256_set1_epi16((short) mu);
+    for (; k + 16 <= len; k += 16) {
+        const __m256i a = _mm256_loadu_si256((const __m256i *) (rr + k));
+        const __m256i b = _mm256_loadu_si256((const __m256i *) (prow + k));
+        const __m256i x = _mm256_add_epi16(a, _mm256_mullo_epi16(b, vf));
+        const __m256i q = _mm256_mulhi_epu16(x, vmu);
+        const __m256i v = _mm256_sub_epi16(x, _mm256_mullo_epi16(q, vp));
+        _mm256_storeu_si256((__m256i *) (rr + k), _mm256_min_epu16(v, _mm256_sub_epi16(v, vp)));
+    }
+#elif defined(__ARM_NEON)
+    const uint16x8_t vf = vdupq_n_u16((uint16_t) f), vp = vdupq_n_u16((uint16_t) p);
+    for (; k + 8 <= len; k += 8) {
+        const uint16x8_t x = vmlaq_u16(vld1q_u16(rr + k), vld1q_u16(prow + k), vf);
+        const uint32x4_t lo = vmull_n_u16(vget_low_u16(x), (uint16_t) mu), hi = vmull_n_u16(vget_high_u16(x), (uint16_t) mu);
+        const uint16x8_t q = vcombine_u16(vshrn_n_u32(lo, 16), vshrn_n_u32(hi, 16));
+        const uint16x8_t v = vmlsq_u16(x, q, vp);
+        vst1q_u16(rr + k, vminq_u16(v, vsubq_u16(v, vp)));
+    }
+#endif
+    for (; k < len; ++k) {
+        const uint32_t x = (uint32_t) rr[k] + f * (uint32_t) prow[k];
+        uint32_t v = x - ((x * mu) >> 16) * p;
+        v -= v >= p ? p : 0;
+        rr[k] = (uint16_t) v;
+    }
+}
+
 bool is_invertible(const uint8_t * m, int r, uint32_t p) {
     // entries stay in [0, p); x = a + f b < p + (p - 1)^2 < 2^16. With mu = floor(2^16 / p), 2^16 - p mu < p, so
     // floor(x mu / 2^16) is floor(x / p) or one less: one conditional subtract, all in 32-bit lanes (vectorizes).
@@ -310,12 +342,7 @@ bool is_invertible(const uint8_t * m, int r, uint32_t p) {
                 continue;
             }
             const uint32_t f = (p - e) * inv % p;
-            for (int k = col + 1; k < r; ++k) {
-                const uint32_t x = (uint32_t) rr[k] + f * (uint32_t) prow[k];
-                uint32_t v = x - ((x * mu) >> 16) * p;
-                v -= v >= p ? p : 0;
-                rr[k] = (uint16_t) v;
-            }
+            row_axpy_mod(rr + col + 1, prow + col + 1, f, r - col - 1, p, mu);
         }
     }
     return true;

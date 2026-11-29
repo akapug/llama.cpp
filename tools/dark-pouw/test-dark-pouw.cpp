@@ -29,7 +29,49 @@ static uint64_t json_u64(const std::string & js, size_t from, const char * key) 
     return strtoull(js.c_str() + at + strlen(key) + 3, nullptr, 10);
 }
 
+// Plain Gaussian elimination with % p: the reference for is_invertible (SIMD row updates).
+static bool invertible_ref(std::vector<uint32_t> a, int r, uint32_t p) {
+    for (int col = 0; col < r; ++col) {
+        int piv = -1;
+        for (int row = col; row < r && piv < 0; ++row) if (a[(size_t) row * r + col] % p) piv = row;
+        if (piv < 0) return false;
+        for (int k = 0; k < r; ++k) std::swap(a[(size_t) piv * r + k], a[(size_t) col * r + k]);
+        uint32_t inv = 1;
+        for (uint32_t e = p - 2, b = a[(size_t) col * r + col] % p; e; e >>= 1, b = b * b % p) if (e & 1) inv = inv * b % p;
+        for (int row = col + 1; row < r; ++row) {
+            const uint32_t f = (p - a[(size_t) row * r + col] % p) * inv % p;
+            for (int k = 0; k < r; ++k) a[(size_t) row * r + k] = (a[(size_t) row * r + k] + f * a[(size_t) col * r + k]) % p;
+        }
+    }
+    return true;
+}
+
+static int invertibility_vs_reference() {
+    xs g{0x1234567ULL};
+    int bad = 0, singular_seen = 0;
+    for (int pi = 0; pi < 9; ++pi) {
+        const uint32_t p = PRIMES[pi];
+        for (int trial = 0; trial < 40; ++trial) {
+            const int r = trial % 2 ? 128 : 3 + (int) (g.next() % 40);
+            std::vector<uint8_t> m((size_t) r * r);
+            for (auto & v : m) v = (uint8_t) (g.next() % p);
+            if (trial % 4 >= 2) {
+                // singular: one row a combination of two others
+                const int i = (int) (g.next() % r), j = (i + 1) % r, k = (i + 2) % r;
+                const uint32_t c = (uint32_t) (g.next() % p);
+                for (int q = 0; q < r; ++q) m[(size_t) i * r + q] = (uint8_t) ((m[(size_t) j * r + q] + c * m[(size_t) k * r + q]) % p);
+            }
+            const bool want = invertible_ref(std::vector<uint32_t>(m.begin(), m.end()), r, p);
+            singular_seen += !want;
+            bad += is_invertible(m.data(), r, p) != want;
+        }
+    }
+    printf("is_invertible vs reference: %d mismatches over 360 matrices (%d singular)\n", bad, singular_seen);
+    return bad == 0 && singular_seen >= 180 ? 0 : 1;
+}
+
 int main(int argc, char ** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--invertibility") return invertibility_vs_reference();
     if (argc < 5) {
         fprintf(stderr, "usage: %s M K N prefix\n", argv[0]);
         return 2;

@@ -103,6 +103,19 @@ std::string gpu_desc(const gpu_ctx * ctx) { return ctx ? ctx->desc : "none"; }
 
 int gpu_row_multiple(const gpu_ctx *) { return R; }
 
+bool gpu_async(const gpu_ctx *) { return false; }
+
+bool gpu_mine_plane_begin(gpu_ctx *, int, gpu_weight *, int64_t, int64_t, int64_t, int, const header &, const uint8_t *, const uint8_t *, const uint8_t *,
+                          uint64_t, int, int64_t, std::string & err) {
+    err = "the Metal driver is synchronous (gpu_async is false)";
+    return false;
+}
+
+bool gpu_mine_plane_end(gpu_ctx *, int, std::vector<uint8_t> &, mine_stats &, std::vector<mine_stats> *, gpu_run &, std::string & err) {
+    err = "the Metal driver is synchronous (gpu_async is false)";
+    return false;
+}
+
 gpu_weight * gpu_weight_upload(gpu_ctx * ctx, const tern_weight & w) {
     gpu_weight * gw = new gpu_weight();
     gw->n = w.n;
