@@ -1,14 +1,15 @@
 > [!NOTE]
-> **This is `llama-dark-pouw`**, a fork of the PrismML llama.cpp line (branch `prism`). It adds **Dark-PoUW**: useful proof-of-work in which miners run real model matmuls on encrypted activations. A miner never sees the prompt, and its work is checked over the exact integers before anything is decrypted.
+> **This is `llama-dark-pouw`**, a fork of the PrismML llama.cpp line (branch `prism`). It adds **Dark-PoUW**: useful proof-of-work in which miners run real model matmuls on encrypted activations. A miner never sees the prompt. Its integer product can be checked by a Freivalds settlement; in the hook this is opt-in (`DPW_SETTLE`), and a failed settlement is counted, not refused.
 >
 > The work is on branch **`dark-pouw`**, in `tools/dark-pouw/`:
 > - **The miner.** A fused PTQ1_0 Dark-PoUW miner for CPU (NEON), Vulkan (`dark-pouw-vulkan.cpp`, `dpw_mine.comp`) and Metal (`dark-pouw.metal`, tested on an emulator only). Its root, noise, tickets, cheater detection and proofs are bit-exact with the Rust reference crate in [emberian/hfhss](https://github.com/emberian/hfhss) (`crates/dark-pouw`).
-> - **The hook.** `LLAMA_MUL_MAT_HOOK_LIB` routes every PTQ1_0 matmul of all 64 layers and the LM head through the miner. Winning tiles are verified against a registered weight root, which refuses the stacked-H cheater. A weight is admitted to the registry only above a minimum block rank.
-> - **Nonlinear ops on three custodians** (`DPW_NONLIN=1`, `dark-nonlin-client.cpp`). RMS_NORM, SILU, SWIGLU and SOFT_MAX run on the reference crate's three-custodian service, as separate processes. The client accepts an output only if its MAC check holds. Built and tested; not yet measured.
+> - **The hook.** `LLAMA_MUL_MAT_HOOK_LIB` routes every PTQ1_0 matmul of all 64 layers and the LM head through the miner.
+- **Tile verification against a registered weight** (`register_weight`, `verify_tile_registered` in `dark-pouw.cpp`). It requires the winning tile's weight strip to open against the registered root, and the opened block to have rank at least `R - 1`, which refuses the stacked-H cheater (`test-dark-pouw.cpp`). The hook does not call it yet.
+> - **Nonlinear ops on three custodians** (`DPW_NONLIN=1`, `dark-nonlin-client.cpp`). RMS_NORM, SILU, SWIGLU and SOFT_MAX run on the reference crate's three-custodian service, as separate processes. The client accepts an output only if its MAC check holds. Built; no test in this tree runs the client, and it is not measured.
 >
 > [`DARK_POUW_ARCHITECTURE.md`](DARK_POUW_ARCHITECTURE.md) has the design, the kernel's dataflow, the security parameters and the results. `[Measured]` on Ternary Bonsai 2.5 27B (PTQ1_0 with MTP), all 64 layers and the head dark, on an i9-12900 with an RX 6750 XT (§9.4):
 > - Vulkan miner, 16-row jobs, GPU denoise: 32.8 s per token plain and 15.7 s with MTP (68% acceptance).
-> - Every run's GPU transcript equals the CPU miner's, every settlement is accepted, and the dark output tokens are the stock greedy tokens.
+> - For the first plane at each job row count, the GPU transcript equals the CPU miner's bit for bit; the other planes are not compared. Every settlement run was accepted, and the dark output tokens are the stock greedy tokens.
 >
 > The CPU-only runs on an Apple M2 Max are in §8, with raw data in `results_dark_pouw_metal.json`.
 >
