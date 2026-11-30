@@ -1520,40 +1520,77 @@ registered_weight register_weight(const tern_weight & w, int n_planes, merkle * 
     rw.n = w.n;
     rw.n_planes = n_planes;
     rw.root = mt.root();
-    // smallest rank of a block W_{l,j} (K-rows l*R.., N-columns j*R..) modulo any plane prime
-    const int64_t kt = w.k / R, nt = w.n / R;
-    std::vector<int> ranks((size_t) kt * nt * n_planes, R);
-    parallel_for(kt * nt, [&](int64_t blk) {
-        const int64_t bl = blk / nt, bj = blk % nt;
-        std::vector<int8_t> cols((size_t) R * R); // cols[c * R + kk] = W[bl R + kk][bj R + c]
-        for (int c = 0; c < R; ++c) {
-            w.decode_block(bj * R + c, bl, &cols[(size_t) c * R]);
-        }
-        std::vector<uint8_t> m((size_t) R * R);
-        for (int t = 0; t < n_planes; ++t) {
-            for (int kk = 0; kk < R; ++kk) {
-                for (int c = 0; c < R; ++c) {
-                    m[(size_t) kk * R + c] = mod_p(cols[(size_t) c * R + kk], PRIMES[t]);
-                }
-            }
-            ranks[(size_t) blk * n_planes + t] = rank_mod_p(m.data(), R, PRIMES[t]);
-        }
-    });
-    rw.min_block_rank = ranks.empty() ? 0 : *std::min_element(ranks.begin(), ranks.end());
     return rw;
 }
 
-std::vector<digest> weight_opening(const merkle & wtree, int64_t k, int64_t n, const tile_proof & pf) {
-    return wtree.path(weight_leaf_index(k, n, pf.t, pf.l, pf.j, pf.sv));
+// The R x R block W_{l,j} (K-rows bl R.., N-columns bj R..) as residues mod p, row-major.
+static void weight_block_mod_p(const tern_weight & w, uint32_t p, int64_t bl, int64_t bj, uint8_t * out) {
+    int8_t col[R];
+    for (int c = 0; c < R; ++c) {
+        w.decode_block(bj * R + c, bl, col);
+        for (int kk = 0; kk < R; ++kk) {
+            out[(size_t) kk * R + c] = mod_p(col[kk], p);
+        }
+    }
+}
+
+int min_block_rank(const tern_weight & w, int n_planes) {
+    const int64_t kt = w.k / R, nt = w.n / R;
+    if (kt <= 0 || nt <= 0 || n_planes <= 0) {
+        return 0;
+    }
+    std::vector<int> ranks((size_t) kt * nt * n_planes, R);
+    parallel_for(kt * nt, [&](int64_t blk) {
+        std::vector<uint8_t> m((size_t) R * R);
+        for (int t = 0; t < n_planes; ++t) {
+            weight_block_mod_p(w, PRIMES[t], blk / nt, blk % nt, m.data());
+            ranks[(size_t) blk * n_planes + t] = rank_mod_p(m.data(), R, PRIMES[t]);
+        }
+    });
+    return *std::min_element(ranks.begin(), ranks.end());
+}
+
+weight_opening open_weight_block(const merkle & wtree, const tern_weight & w, const tile_proof & pf) {
+    weight_opening o;
+    for (int s = 0; s < R / SUB; ++s) {
+        std::vector<uint8_t> strip((size_t) R * SUB);
+        extract_w_strip(w, PRIMES[pf.t], pf.l, pf.j, s, strip.data());
+        o.strips.push_back(strip);
+        o.paths.push_back(wtree.path(weight_leaf_index(w.k, w.n, pf.t, pf.l, pf.j, s)));
+    }
+    return o;
 }
 
 bool verify_tile_registered(const header & h, int64_t m, int64_t k, int64_t n, int n_planes, const tile_proof & pf, uint64_t target,
-                            const registered_weight & w, const std::vector<digest> & w_path) {
-    if (!w.admissible() || k != w.k || n != w.n || n_planes != w.n_planes || !verify_tile(h, m, k, n, n_planes, pf, target)) {
+                            const registered_weight & w, const weight_opening & opening) {
+    if (k != w.k || n != w.n || n_planes != w.n_planes || !verify_tile(h, m, k, n, n_planes, pf, target)) {
         return false;
     }
-    const digest leaf = strip_leaf_hash('B', pf.t, pf.l, pf.j, pf.sv, pf.b_strip.data(), pf.b_strip.size());
-    return merkle_verify(w.root, leaf, weight_leaf_index(k, n, pf.t, pf.l, pf.j, pf.sv), w_path);
+    const int subs = R / SUB;
+    if ((int) opening.strips.size() != subs || (int) opening.paths.size() != subs || opening.strips[pf.sv] != pf.b_strip) {
+        return false;
+    }
+    const uint32_t p = PRIMES[pf.t];
+    std::vector<uint8_t> block((size_t) R * R);
+    for (int s = 0; s < subs; ++s) {
+        const std::vector<uint8_t> & strip = opening.strips[s];
+        if (strip.size() != (size_t) R * SUB) {
+            return false;
+        }
+        for (uint8_t b : strip) {
+            if (b >= p) {
+                return false;
+            }
+        }
+        if (!merkle_verify(w.root, strip_leaf_hash('B', pf.t, pf.l, pf.j, s, strip.data(), strip.size()),
+                           weight_leaf_index(k, n, pf.t, pf.l, pf.j, s), opening.paths[s])) {
+            return false;
+        }
+        for (int row = 0; row < R; ++row) {
+            memcpy(&block[(size_t) row * R + s * SUB], &strip[(size_t) row * SUB], SUB);
+        }
+    }
+    return rank_mod_p(block.data(), R, p) >= R - RANK_SLACK;
 }
 
 // ---------------------------------------------------------------- Freivalds settlement

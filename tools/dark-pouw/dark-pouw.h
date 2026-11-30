@@ -239,33 +239,39 @@ struct tile_proof {
 tile_proof prove_tile(const job & jb, const header & h, int t, const mine_stats & st);
 bool verify_tile(const header & h, int64_t m, int64_t k, int64_t n, int n_planes, const tile_proof & pf, uint64_t target);
 
-// Registry record of one weight at one plane count: the Merkle root over weight_leaves(w, n_planes) on their own
-// (the same leaves, order and zero padding as the B part of every job tree). Same root as the crate's
-// weight_binding::WeightTree for the same weight planes.
-// min_block_rank is the smallest rank of an R x R block W_{l,j} modulo any plane prime; a record below R - RANK_SLACK
-// is not admissible (on a zero block the stacked factorization is exact; a low-rank block makes the A' W half cheap).
-// This is a filter for that shape, not a bound on the cost of a structured block that passes it (a permutation);
-// which weights are registered is a trust decision.
-constexpr int RANK_SLACK = 8;
-static_assert(R >= RANK_SLACK, "tile size below the rank slack");
+// Registry record of one weight at one plane count: the Merkle root over weight_leaves(w, n_planes) on their own (the
+// same leaves, order and zero padding as the B part of every job tree). Same root as the crate's
+// weight_binding::WeightTree for the same weight planes. No summary of the weight is stored: admissibility is computed
+// by the verifier from the opened winning block, so it is bound to the root.
 struct registered_weight {
     int64_t k = 0, n = 0;
     int n_planes = 0;
-    int min_block_rank = 0;
     digest root{};
-    bool admissible() const { return min_block_rank >= R - RANK_SLACK; }
 };
+// A winning block W_{l,j} of plane t may have rank down to R - RANK_SLACK modulo p_t. On a zero block the stacked
+// factorization is exact and a low-rank block makes the A' W half cheap; this filters those. It does not make a
+// structured block that passes it (a permutation) expensive.
+constexpr int RANK_SLACK = 8;
+static_assert(R >= RANK_SLACK, "tile size below the rank slack");
 // Rank of an r x r matrix over GF(p) (entries reduced mod p first).
 int rank_mod_p(const uint8_t * m, int r, uint32_t p);
 // The record and, if tree is given, the tree whose paths open B strips against it.
 registered_weight register_weight(const tern_weight & w, int n_planes, merkle * tree = nullptr);
-// Path of the proof's B strip (t, l, j, sv) in a register_weight tree.
-std::vector<digest> weight_opening(const merkle & wtree, int64_t k, int64_t n, const tile_proof & pf);
-// verify_tile, and the proof's B strip opens against the registered weight under the job's own dims and plane count.
-// Without it a miner commits its own job: with B = 0 every tile is H_{i,l} F_{R,j} (the stacked-H cheater), whose
-// proofs verify_tile accepts.
+// Registrar's report: smallest rank of any block W_{l,j} modulo any plane prime (every block can win, so every block
+// must pass). Not read by the verifier.
+int min_block_rank(const tern_weight & w, int n_planes);
+// The winning block W_{l,j} of plane t: its R / SUB strips (R x SUB residues each) and their paths in the weight tree.
+struct weight_opening {
+    std::vector<std::vector<uint8_t>> strips;
+    std::vector<std::vector<digest>> paths;
+};
+weight_opening open_weight_block(const merkle & wtree, const tern_weight & w, const tile_proof & pf);
+// verify_tile, the job's k, n and plane count equal the record's, every strip of the opened block opens against the
+// registered root, the proof's B strip is strip sv of that block, and the block's rank mod p_t, computed here from the
+// opened bytes, is at least R - RANK_SLACK. Without the binding a miner commits its own job: with B = 0 every tile is
+// H_{i,l} F_{R,j} (the stacked-H cheater), whose proofs verify_tile accepts.
 bool verify_tile_registered(const header & h, int64_t m, int64_t k, int64_t n, int n_planes, const tile_proof & pf, uint64_t target,
-                            const registered_weight & w, const std::vector<digest> & w_path);
+                            const registered_weight & w, const weight_opening & opening);
 
 // Generic mod-p products (centered int8 operands, exact int32 accumulation)
 // C[m][n] = sum_k X[m][k] Y[k][n] mod p; X is rows x depth, Yt is cols x depth (transposed), both centered int8

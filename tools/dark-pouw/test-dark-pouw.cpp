@@ -203,16 +203,17 @@ int main(int argc, char ** argv) {
 
         // The target is the one fixed before mining; a plane without a winner has no valid proof at it.
         tile_proof pf = prove_tile(jb, h, t, po.st);
-        const std::vector<digest> w_path = weight_opening(w_tree, k, n, pf);
+        const weight_opening w_open = open_weight_block(w_tree, w, pf);
         check(verify_tile(h, m, k, n, n_planes, pf, target) == (po.st.winners > 0), "best tile verifies at the committed target iff it wins");
-        check(verify_tile_registered(h, m, k, n, n_planes, pf, UINT64_MAX, w_reg, w_path), "best tile opens against the registered weight");
+        check(verify_tile_registered(h, m, k, n, n_planes, pf, UINT64_MAX, w_reg, w_open), "best tile's block opens against the registered weight");
         tile_proof bad = pf;
         bad.a_strip[3] = (uint8_t) ((bad.a_strip[3] + 1) % PRIMES[t]);
         check(!verify_tile(h, m, k, n, n_planes, bad, UINT64_MAX), "tampered proof rejected");
         printf("  proof %zu bytes\n", pf.bytes());
     }
-    // #tooth: the stacked-H cheater's own job (A = 0, every weight scale 0, so B = 0). Its best tile verifies under its
-    // own root, so verify_tile alone accepts it; verify_tile_registered rejects it for any opening it can build.
+    // #tooth: the stacked-H cheater's own job (A = 0, every weight scale 0, so B = 0), its own registered record and its
+    // own opening. The verifier this tool had before trusted a min_block_rank integer stored in the record; the cheater
+    // writes 128 there and wins. The current verifier recomputes the rank from the opened block and rejects.
     {
         tern_weight wz = w;
         wz.q.assign((size_t) n * (k / R), 0);
@@ -226,25 +227,64 @@ int main(int argc, char ** argv) {
         mine_stats cz = solve_plane_cheater_cpu(m, k, n, hz, 0, easy, nullptr);
         tile_proof pz = prove_tile(jz, hz, 0, cz);
         merkle wz_tree;
-        register_weight(wz, n_planes, &wz_tree);
+        const registered_weight zreg = register_weight(wz, n_planes, &wz_tree);
+        const weight_opening zopen = open_weight_block(wz_tree, wz, pz);
         check(cz.winners > 0 && verify_tile(hz, m, k, n, n_planes, pz, easy), "cheater's zero-job proof passes the root-only verifier");
-        check(!verify_tile_registered(hz, m, k, n, n_planes, pz, easy, w_reg, weight_opening(w_tree, k, n, pz)) &&
-                  !verify_tile_registered(hz, m, k, n, n_planes, pz, easy, w_reg, weight_opening(wz_tree, k, n, pz)),
-              "registered-weight verifier rejects the cheater's proof");
-        check(w_reg.admissible(), "the test weight is admissible (every block of rank >= R - RANK_SLACK)");
+        // the old check, replicated: claimed rank >= R - 8, verify_tile, and the winning strip's path under the root
+        const int claimed_rank = R;
+        const size_t idx = (size_t) pz.t * (k / R) * (n / SUB) + ((size_t) pz.l * (n / R) + pz.j) * (R / SUB) + pz.sv;
+        const bool old_ok = claimed_rank >= R - RANK_SLACK && verify_tile(hz, m, k, n, n_planes, pz, easy) &&
+                            merkle_verify(zreg.root, strip_leaf_hash('B', pz.t, pz.l, pz.j, pz.sv, pz.b_strip.data(), pz.b_strip.size()), idx, zopen.paths[pz.sv]);
+        check(old_ok, "old verifier (trusted rank field edited to 128) accepts the cheater's own record and opening");
+        check(!verify_tile_registered(hz, m, k, n, n_planes, pz, easy, zreg, zopen), "current verifier rejects the same proof, record and opening");
+        check(!verify_tile_registered(hz, m, k, n, n_planes, pz, easy, w_reg, zopen) &&
+                  !verify_tile_registered(hz, m, k, n, n_planes, pz, easy, w_reg, open_weight_block(w_tree, w, pz)),
+              "against the honest record the cheater's proof is rejected for either opening");
+        check(min_block_rank(wz, n_planes) == 0 && min_block_rank(w, n_planes) >= R - RANK_SLACK, "registrar report: zero weight rank 0, test weight passes");
         {
             uint8_t d3[9] = {1, 0, 0, 0, 1, 0, 0, 0, 251};
             check(rank_mod_p(d3, 3, 251) == 2, "rank_mod_p reduces entries: diag(1, 1, 251) has rank 2 mod 251");
         }
-        merkle wz_tree2;
-        const registered_weight zreg = register_weight(wz, n_planes, &wz_tree2);
-        check(zreg.min_block_rank == 0 && !zreg.admissible() &&
-                  !verify_tile_registered(hz, m, k, n, n_planes, pz, easy, zreg, weight_opening(wz_tree2, k, n, pz)),
-              "a zero weight's own record is inadmissible: registering B = 0 does not help the cheater");
         registered_weight other = w_reg;
         other.n_planes = n_planes - 1;
         tile_proof ph = prove_tile(jb, h, 0, solve_plane_cpu(jb, h, 0, easy, transcript::product_tile, true, m).st);
-        check(!verify_tile_registered(h, m, k, n, n_planes, ph, easy, other, weight_opening(w_tree, k, n, ph)), "record with another plane count rejected");
+        check(!verify_tile_registered(h, m, k, n, n_planes, ph, easy, other, open_weight_block(w_tree, w, ph)), "record with another plane count rejected");
+        weight_opening swapped = open_weight_block(w_tree, w, ph);
+        std::swap(swapped.strips[0], swapped.strips[1]);
+        check(!verify_tile_registered(h, m, k, n, n_planes, ph, easy, w_reg, swapped), "opening with two strips swapped rejected");
+    }
+    // The slack on the winning block: block (0, 0) of the weight gets columns R - def .. R copied from column 0, so its
+    // rank is R - def. A proof on block (0, 0) passes at def = 8 and fails at def = 9 (literal: pins RANK_SLACK = 8 in
+    // both directions); a proof on block (0, 1), full rank, passes either way.
+    if (k >= R && n >= 2 * R) {
+        for (int def : {9, 8}) {
+            std::vector<int8_t> bd = b_int;
+            for (int64_t rr = 0; rr < R; ++rr) for (int c = R - def; c < R; ++c) bd[(size_t) rr * n + c] = bd[(size_t) rr * n + 0];
+            std::vector<float> wfd((size_t) n * k);
+            for (int64_t c = 0; c < n; ++c) for (int64_t rr = 0; rr < k; ++rr) wfd[(size_t) c * k + rr] = bd[(size_t) rr * n + c];
+            std::vector<uint8_t> bblocks((size_t) n * (k / R) * PTQ1_BLOCK_BYTES);
+            ggml_quantize_chunk(GGML_TYPE_PTQ1_0, wfd.data(), bblocks.data(), 0, n, k, nullptr);
+            tern_weight wd;
+            wd.n = n; wd.k = k; wd.blocks = bblocks.data();
+            job jd = jb;
+            jd.w = &wd;
+            jd.commit();
+            header hd = h;
+            hd.root = jd.tree.root();
+            merkle wd_tree;
+            const registered_weight dreg = register_weight(wd, n_planes, &wd_tree);
+            for (int bj : {0, 1}) {
+                mine_stats at_st;
+                at_st.bi = 0; at_st.bl = 0; at_st.bj = (uint16_t) bj; at_st.su = 0; at_st.sv = 1;
+                tile_proof pd = prove_tile(jd, hd, 0, at_st);
+                const bool want = bj == 1 || def == 8;
+                const bool got = verify_tile(hd, m, k, n, n_planes, pd, UINT64_MAX) &&
+                                 verify_tile_registered(hd, m, k, n, n_planes, pd, UINT64_MAX, dreg, open_weight_block(wd_tree, wd, pd));
+                char what[120];
+                snprintf(what, sizeof what, "deficit %d, proof on block (0, %d): registered verifier %s", def, bj, want ? "accepts" : "rejects");
+                check(got == want, what);
+            }
+        }
     }
     // joint rounding vectors: (u0, u1, u2) -> the three F_p61 shares, same dealer streams as the crate
     {
