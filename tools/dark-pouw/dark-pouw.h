@@ -243,8 +243,9 @@ bool verify_tile(const header & h, int64_t m, int64_t k, int64_t n, int n_planes
 // (the same leaves, order and zero padding as the B part of every job tree). Same root as the crate's
 // weight_binding::WeightTree for the same weight planes.
 // min_block_rank is the smallest rank of an R x R block W_{l,j} modulo any plane prime; a record below R - RANK_SLACK
-// is not admissible (a zero or low-rank block makes the stacked factorization valid there). This is a filter for that
-// shape, not a bound on the cost of a structured full-rank block; which weights are registered is a trust decision.
+// is not admissible (on a zero block the stacked factorization is exact; a low-rank block makes the A' W half cheap).
+// This is a filter for that shape, not a bound on the cost of a structured block that passes it (a permutation);
+// which weights are registered is a trust decision.
 constexpr int RANK_SLACK = 8;
 static_assert(R >= RANK_SLACK, "tile size below the rank slack");
 struct registered_weight {
