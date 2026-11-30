@@ -4,6 +4,10 @@
 #include "ggml.h"
 
 #include <cerrno>
+#include <fcntl.h>
+#if defined(__APPLE__)
+#include <sys/ucred.h>
+#endif
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -90,12 +94,28 @@ struct dnl_client::link {
         uint8_t l[8];
         read_all(l, 8);
         const uint64_t n = get_u64(l);
+        // no op output is near this size (a 2^24-entry output is 128 MiB); a custodian cannot make the client allocate more
+        if (n > (1ull << 30)) GGML_ABORT("dark-nonlin: custodian frame of %llu bytes refused", (unsigned long long) n);
         std::vector<uint8_t> b(n);
         read_all(b.data(), n);
         recv += 8 + n;
         return b;
     }
 };
+
+// PID of the process at the other end of a connected Unix socket (kernel-supplied, not claimed by the peer).
+static int peer_pid(int fd) {
+#if defined(__linux__)
+    struct ucred cr{};
+    socklen_t len = sizeof(cr);
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cr, &len) == 0) return (int) cr.pid;
+#elif defined(__APPLE__)
+    pid_t pid = 0;
+    socklen_t len = sizeof(pid);
+    if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &len) == 0) return (int) pid;
+#endif
+    return -1;
+}
 
 dnl_client::dnl_client(const std::string & bin, int threads) {
     char tmpl[] = "/tmp/dnl-XXXXXX";
@@ -107,6 +127,7 @@ dnl_client::dnl_client(const std::string & bin, int threads) {
     addr.sun_family = AF_UNIX;
     GGML_ASSERT(sock.size() < sizeof(addr.sun_path));
     memcpy(addr.sun_path, sock.c_str(), sock.size() + 1);
+    if (lfd >= 0) fcntl(lfd, F_SETFD, FD_CLOEXEC);
     if (lfd < 0 || bind(lfd, (sockaddr *) &addr, sizeof(addr)) != 0 || listen(lfd, 3) != 0) {
         GGML_ABORT("dark-nonlin: cannot listen on %s (%s)", sock.c_str(), strerror(errno));
     }
@@ -119,25 +140,28 @@ dnl_client::dnl_client(const std::string & bin, int threads) {
     for (int i = 0; i < 3; ++i) {
         const std::string id = std::to_string(i);
         const char * argv[] = {bin.c_str(), "--custodian", id.c_str(), "--dir", dir.c_str(), "--threads", th.c_str(), nullptr};
+        // the custodians get no environment of the client (they need none)
+        const char * envp[] = {"PATH=/usr/bin:/bin", nullptr};
         pid_t pid = 0;
-        if (posix_spawn(&pid, bin.c_str(), nullptr, nullptr, (char * const *) argv, environ) != 0) {
+        if (posix_spawn(&pid, bin.c_str(), nullptr, nullptr, (char * const *) argv, (char * const *) envp) != 0) {
             GGML_ABORT("dark-nonlin: cannot start custodian %d from %s (DPW_NONLIN_BIN)", i, bin.c_str());
         }
         pids.push_back((int) pid);
-    }
-    {
-        // the custodians' PIDs, for stopping them by PID if this process dies before finish()
-        std::ofstream pf(dir + "/custodians.pid");
-        for (int p : pids) pf << p << "\n";
+        // the custodians' PIDs, written as each starts, for stopping them by PID if this process dies before finish()
+        std::ofstream(dir + "/custodians.pid", std::ios::app) << pid << "\n";
     }
     links.assign(3, nullptr);
     for (int k = 0; k < 3; ++k) {
         const int fd = accept(lfd, nullptr, nullptr);
         if (fd < 0) GGML_ABORT("dark-nonlin: accept failed (%s)", strerror(errno));
+        fcntl(fd, F_SETFD, FD_CLOEXEC);
         link * l = new link();
         l->fd = fd;
         const auto idf = l->recv_frame();
-        GGML_ASSERT(idf.size() == 1 && idf[0] < 3 && !links[idf[0]]);
+        if (idf.size() != 1 || idf[0] >= 3 || links[idf[0]]) GGML_ABORT("dark-nonlin: bad custodian id frame");
+        // the id a custodian claims must belong to the process spawned for it, so no process can take two links
+        const int pp = peer_pid(fd);
+        if (pp != pids[idf[0]]) GGML_ABORT("dark-nonlin: link claiming custodian %d comes from pid %d, not the spawned %d", idf[0], pp, pids[idf[0]]);
         links[idf[0]] = l;
     }
     close(lfd);
@@ -157,7 +181,7 @@ std::vector<std::string> dnl_client::finish() {
     if (done) return out;
     done = true;
     for (link * l : links) {
-        std::vector<uint8_t> m = {'D', 'N', 'L', '1', DNL_QUIT};
+        std::vector<uint8_t> m = {'D', 'N', 'L', '2', DNL_QUIT};
         put_u32(m, 0);
         put_u32(m, 0);
         l->send(m);
@@ -172,7 +196,9 @@ std::vector<std::string> dnl_client::finish() {
     }
     for (int p : pids) {
         int st = 0;
-        waitpid(p, &st, 0);
+        pid_t r;
+        while ((r = waitpid(p, &st, 0)) < 0 && errno == EINTR) {}
+        if (r != p) GGML_ABORT("dark-nonlin: waitpid(%d) failed (%s)", p, strerror(errno));
         if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) GGML_ABORT("dark-nonlin: custodian %d exited with status %d", p, st);
     }
     for (const char * f : {"/client.sock", "/peer0.sock", "/peer1.sock", "/peer2.sock", "/custodians.pid"}) unlink((dir + f).c_str());
@@ -198,7 +224,7 @@ std::vector<double> dnl_client::call(dnl_op op, int64_t rows, int64_t cols, cons
     std::vector<std::vector<uint64_t>> sh(3 * arrays.size());
     for (size_t a = 0; a < arrays.size(); ++a) share(*arrays[a], &sh[3 * a]);
     for (int p = 0; p < 3; ++p) {
-        std::vector<uint8_t> m = {'D', 'N', 'L', '1', (uint8_t) op};
+        std::vector<uint8_t> m = {'D', 'N', 'L', '2', (uint8_t) op};
         put_u32(m, (uint32_t) rows);
         put_u32(m, (uint32_t) cols);
         for (size_t a = 0; a < arrays.size(); ++a) {
@@ -214,14 +240,17 @@ std::vector<double> dnl_client::call(dnl_op op, int64_t rows, int64_t cols, cons
     // values: tag, frac, shares
     std::vector<uint64_t> y;
     int frac = -1;
+    const size_t n_want = (size_t) (rows * cols);
     for (int p = 0; p < 3; ++p) {
         const auto r = links[p]->recv_frame();
         if (r.size() < 8) GGML_ABORT("dark-nonlin: short output frame");
         uint32_t tl;
         memcpy(&tl, r.data(), 4);
+        if (tl > r.size() - 8 || (r.size() - 8 - tl) % 8 != 0) GGML_ABORT("dark-nonlin: malformed output frame from custodian %d", p);
         uint32_t fr;
         memcpy(&fr, r.data() + 4 + tl, 4);
         const size_t n = (r.size() - 8 - tl) / 8;
+        if (n != n_want) GGML_ABORT("dark-nonlin: custodian %d returned %zu values for %zu", p, n, n_want);
         if (p == 0) {
             y.assign(n, 0);
             frac = (int) fr;
@@ -232,7 +261,9 @@ std::vector<double> dnl_client::call(dnl_op op, int64_t rows, int64_t cols, cons
         if ((int) fr != DNL_OUT_FRAC) GGML_ABORT("dark-nonlin: custodian %d reports output scale 2^-%u, not 2^-%d: output rejected", p, fr, DNL_OUT_FRAC);
         for (size_t i = 0; i < n; ++i) y[i] = padd(y[i], get_u64(r.data() + 8 + tl + 8 * i) % P61_PRIME);
     }
-    // MAC check: Delta_j from both of its holders must agree, and sum_p m_p = Delta y
+    // MAC check: Delta_j from both of its holders must agree, and sum_p m_p = Delta y. The relation holds for the sum
+    // over all three custodians only (single pairs (y_p, m_p) are not MACs), so a custodian that replays or alters its
+    // own pair without knowing Delta breaks it.
     uint64_t dk[3][2];
     std::vector<uint64_t> msum(y.size(), 0);
     for (int p = 0; p < 3; ++p) {
@@ -262,15 +293,34 @@ std::vector<double> dnl_client::call(dnl_op op, int64_t rows, int64_t cols, cons
 }
 
 void dnl_client::rms_norm(const float * x, int64_t rows, int64_t d, float eps, float * yo) {
-    std::vector<uint64_t> xs((size_t) (rows * d)), cs((size_t) rows);
+    if (!(eps > 0)) GGML_ABORT("dark-nonlin: RMS_NORM eps %g must be positive", (double) eps);
+    // all-zero rows: x / sqrt(0 + eps) = 0 exactly, as in the stock op; the other rows go to the custodians
+    std::vector<int64_t> live;
     for (int64_t r = 0; r < rows; ++r) {
         const float * row = x + r * d;
+        bool any = false;
+        for (int64_t j = 0; j < d; ++j) {
+            if (!std::isfinite(row[j])) GGML_ABORT("dark-nonlin: RMS_NORM row %lld has a non-finite entry", (long long) r);
+            any |= row[j] != 0.0f;
+        }
+        if (any) {
+            live.push_back(r);
+        } else {
+            for (int64_t j = 0; j < d; ++j) yo[r * d + j] = 0.0f;
+        }
+    }
+    if (live.empty()) return;
+    if (d > 8192) GGML_ABORT("dark-nonlin: RMS_NORM rows of %lld > 8192 entries are outside the custodians' rsqrt bound", (long long) d);
+    const int64_t nl = (int64_t) live.size();
+    // x' at 2^24 (the output product) and at 2^20 (the custodians' sum of squares): two encodings of the client's values
+    std::vector<uint64_t> xs((size_t) (nl * d)), x20((size_t) (nl * d)), cs((size_t) nl);
+    for (int64_t k = 0; k < nl; ++k) {
+        const float * row = x + live[(size_t) k] * d;
         double amax = 0;
         for (int64_t j = 0; j < d; ++j) amax = std::max(amax, (double) std::fabs(row[j]));
-        if (!(amax > 0) || !std::isfinite(amax)) GGML_ABORT("dark-nonlin: RMS_NORM row %lld is all zero or not finite", (long long) r);
         // Power-of-two scale x' = x 2^-e, kept from the custodians; the eps term becomes c = d eps 2^-2e. e = max(e_x,
         // e_c): e_x puts max |x'| in (1/2, 1], e_c is the smallest e with c < d/2 (then c >= d/8). Either way
-        // w = sum x'^2 + c lies in (1/4, 3d/2), inside the window of the custodians' rsqrt (dark_custodiand/ops.rs).
+        // w = sum x'^2 + c lies in (min(1/4, d/8), 3d/2), inside the window of the custodians' rsqrt (dark_custodiand/ops.rs).
         int ex = 0;
         const double m = std::frexp(amax, &ex); // amax = m 2^ex, m in [1/2, 1)
         if (m == 0.5) ex -= 1;
@@ -280,12 +330,16 @@ void dnl_client::rms_norm(const float * x, int64_t rows, int64_t d, float eps, f
         const int e = std::max(ex, ec);
         const double c = (double) d * eps * std::ldexp(1.0, -2 * e);
         GGML_ASSERT(c < (double) d / 2 && (e == ex || c >= (double) d / 8));
-        if (d > 8192) GGML_ABORT("dark-nonlin: RMS_NORM rows of %lld > 8192 entries are outside the custodians' rsqrt bound", (long long) d);
-        for (int64_t j = 0; j < d; ++j) xs[(size_t) (r * d + j)] = fp_of(std::ldexp((double) row[j], -e), DNL_X_FRAC);
-        cs[(size_t) r] = fp_of(c, DNL_C_FRAC);
+        for (int64_t j = 0; j < d; ++j) {
+            xs[(size_t) (k * d + j)] = fp_of(std::ldexp((double) row[j], -e), DNL_X_FRAC);
+            x20[(size_t) (k * d + j)] = fp_of(std::ldexp((double) row[j], -e), 20);
+        }
+        cs[(size_t) k] = fp_of(c, DNL_C_FRAC);
     }
-    const auto y = call(DNL_RMS_NORM, rows, d, {&xs, &cs}, nullptr);
-    for (size_t i = 0; i < y.size(); ++i) yo[i] = (float) y[i];
+    const auto y = call(DNL_RMS_NORM, nl, d, {&xs, &x20, &cs}, nullptr);
+    for (int64_t k = 0; k < nl; ++k) {
+        for (int64_t j = 0; j < d; ++j) yo[live[(size_t) k] * d + j] = (float) y[(size_t) (k * d + j)];
+    }
 }
 
 void dnl_client::silu(const float * g, int64_t n, float * yo) {
@@ -316,7 +370,9 @@ void dnl_client::soft_max(const float * s, const uint8_t * masked, int64_t rows,
     for (int64_t r = 0; r < rows; ++r) {
         double m = -INFINITY;
         for (int64_t j = 0; j < len; ++j) {
-            if (!masked[r * len + j]) m = std::max(m, (double) s[r * len + j]);
+            if (masked[r * len + j]) continue;
+            if (!std::isfinite(s[r * len + j])) GGML_ABORT("dark-nonlin: SOFT_MAX row %lld has a non-finite unmasked score", (long long) r);
+            m = std::max(m, (double) s[r * len + j]);
         }
         if (!std::isfinite(m)) GGML_ABORT("dark-nonlin: SOFT_MAX row %lld has no unmasked finite entry", (long long) r);
         for (int64_t j = 0; j < len; ++j) {

@@ -751,6 +751,7 @@ void nl_compute(ggml_tensor * dst, void * data, void *) {
                             m = mk->type == GGML_TYPE_F16 ? ggml_fp16_to_fp32(*(const ggml_fp16_t *) (mrow + i0 * mk->nb[0])) : *(const float *) (mrow + i0 * mk->nb[0]);
                         }
                         s[o] = sv[o] * r.scale + m;
+                        // -inf is a masked entry (exp(-inf) = 0 in the stock op); NaN or +inf aborts in the client
                         masked[o] = std::isinf(s[o]) && s[o] < 0;
                     }
                 }
@@ -841,6 +842,12 @@ extern "C" __attribute__((visibility("default"))) const llama_mul_mat_hook_i * l
         S->cache_w8 = env_int("DPW_CACHE_W8", 0) != 0;
         S->nonlin_profile = env_int("DPW_NONLIN_PROFILE", 0) != 0;
         S->nonlin = env_int("DPW_NONLIN", 0) != 0 || S->nonlin_profile;
+        if (S->nonlin_profile && env_int("DPW_NONLIN", 0) != 0) {
+            GGML_ABORT("dark-pouw: DPW_NONLIN=1 and DPW_NONLIN_PROFILE=1 together: the profile computes in cleartext; set one");
+        }
+        if (S->nonlin_profile) {
+            fprintf(stderr, "dark-pouw: DPW_NONLIN_PROFILE=1: RMS_NORM, SILU, SWIGLU, SOFT_MAX run in CLEARTEXT here (measurement of their input ranges, not a dark mode)\n");
+        }
         S->nonlin_threads = env_int("DPW_NONLIN_THREADS", 2);
         S->nonlin_check_every = env_int("DPW_NONLIN_CHECK", 0);
         if (S->nonlin && !S->nonlin_profile) {

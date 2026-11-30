@@ -1,4 +1,5 @@
-// Client side of the three-custodian nonlinear-op service (`dark_custodiand` in the dark-pouw reference crate).
+// Client side of the three-custodian nonlinear-op service (`dark_custodiand` in the dark-pouw reference crate),
+// request magic DNL2.
 //
 // The client spawns three custodian processes, which form their own socket mesh and connect back to it. For each op
 // it splits the input into additive F_p61 shares (one per custodian), receives the three output shares with their MAC

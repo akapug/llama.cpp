@@ -4428,6 +4428,11 @@ void llama_context::opt_epoch_iter(
             gf_res_prev_active = nullptr;
             res->reset();
 
+            // the nonlinear-op hook's custom nodes have no backward pass; refuse rather than train on cleartext ops
+            if (llama_nonlin_hook_active()) {
+                GGML_ABORT("training is not supported with the nonlinear-op hook (DPW_NONLIN) installed");
+            }
+
             auto * gf = model.build_graph(gparams);
 
             struct ggml_context * ctx_compute_opt;

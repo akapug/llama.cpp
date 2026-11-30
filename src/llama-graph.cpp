@@ -1735,6 +1735,10 @@ static void llama_nonlin_hook_op(ggml_tensor * dst, int ith, int nth, void * nod
     }
 }
 
+bool llama_nonlin_hook_active() {
+    return g_nonlin_hook.prepare != nullptr;
+}
+
 void llama_nonlin_rewrite(ggml_cgraph * gf) {
     if (!g_nonlin_hook.prepare || !gf) {
         return;
@@ -1742,6 +1746,13 @@ void llama_nonlin_rewrite(ggml_cgraph * gf) {
     for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
         ggml_tensor * node = ggml_graph_node(gf, i);
         int kind = 0;
+        if (node->op == GGML_OP_FLASH_ATTN_EXT) {
+            // attention's softmax is inside this kernel and would stay in cleartext
+            GGML_ABORT("the nonlinear-op hook routes SOFT_MAX nodes; run with flash attention off (-fa off)");
+        }
+        if (node->op == GGML_OP_GLU && (ggml_get_glu_op(node) == GGML_GLU_OP_SWIGLU_OAI || ggml_get_glu_op(node) == GGML_GLU_OP_SWIGLU_CLAMP)) {
+            GGML_ABORT("the nonlinear-op hook does not implement %s", ggml_op_desc(node));
+        }
         if (node->op == GGML_OP_RMS_NORM) {
             kind = LLAMA_NONLIN_RMS_NORM;
         } else if (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SILU) {
