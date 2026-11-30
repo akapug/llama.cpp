@@ -248,10 +248,11 @@ struct registered_weight {
     int n_planes = 0;
     digest root{};
 };
-// A winning block W_{l,j} of plane t may have rank down to R - RANK_SLACK modulo p_t. On a zero block the stacked
+// A winning block W_{l,j} of plane t may have rank down to R - RANK_SLACK modulo p_t (a rank-(R - 1) block saves under
+// 1 / R of its product). On a zero block the stacked
 // factorization is exact and a low-rank block makes the A' W half cheap; this filters those. It does not make a
 // structured block that passes it (a permutation) expensive.
-constexpr int RANK_SLACK = 8;
+constexpr int RANK_SLACK = 1; // real Bonsai 27B layer-0 blocks have rank >= 127 of 128
 static_assert(R >= RANK_SLACK, "tile size below the rank slack");
 // Rank of an r x r matrix over GF(p) (entries reduced mod p first).
 int rank_mod_p(const uint8_t * m, int r, uint32_t p);

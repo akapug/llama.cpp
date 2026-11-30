@@ -233,7 +233,7 @@ int main(int argc, char ** argv) {
         // the old check, replicated: claimed rank >= R - 8, verify_tile, and the winning strip's path under the root
         const int claimed_rank = R;
         const size_t idx = (size_t) pz.t * (k / R) * (n / SUB) + ((size_t) pz.l * (n / R) + pz.j) * (R / SUB) + pz.sv;
-        const bool old_ok = claimed_rank >= R - RANK_SLACK && verify_tile(hz, m, k, n, n_planes, pz, easy) &&
+        const bool old_ok = claimed_rank >= R - 8 /* the old RANK_SLACK */ && verify_tile(hz, m, k, n, n_planes, pz, easy) &&
                             merkle_verify(zreg.root, strip_leaf_hash('B', pz.t, pz.l, pz.j, pz.sv, pz.b_strip.data(), pz.b_strip.size()), idx, zopen.paths[pz.sv]);
         check(old_ok, "old verifier (trusted rank field edited to 128) accepts the cheater's own record and opening");
         check(!verify_tile_registered(hz, m, k, n, n_planes, pz, easy, zreg, zopen), "current verifier rejects the same proof, record and opening");
@@ -254,10 +254,10 @@ int main(int argc, char ** argv) {
         check(!verify_tile_registered(h, m, k, n, n_planes, ph, easy, w_reg, swapped), "opening with two strips swapped rejected");
     }
     // The slack on the winning block: block (0, 0) of the weight gets columns R - def .. R copied from column 0, so its
-    // rank is R - def. A proof on block (0, 0) passes at def = 8 and fails at def = 9 (literal: pins RANK_SLACK = 8 in
+    // rank is R - def. A proof on block (0, 0) passes at def = 1 and fails at def = 2 (literal: pins RANK_SLACK = 1 in
     // both directions); a proof on block (0, 1), full rank, passes either way.
     if (k >= R && n >= 2 * R) {
-        for (int def : {9, 8}) {
+        for (int def : {2, 1}) {
             std::vector<int8_t> bd = b_int;
             for (int64_t rr = 0; rr < R; ++rr) for (int c = R - def; c < R; ++c) bd[(size_t) rr * n + c] = bd[(size_t) rr * n + 0];
             std::vector<float> wfd((size_t) n * k);
@@ -277,7 +277,7 @@ int main(int argc, char ** argv) {
                 mine_stats at_st;
                 at_st.bi = 0; at_st.bl = 0; at_st.bj = (uint16_t) bj; at_st.su = 0; at_st.sv = 1;
                 tile_proof pd = prove_tile(jd, hd, 0, at_st);
-                const bool want = bj == 1 || def == 8;
+                const bool want = bj == 1 || def == 1;
                 const bool got = verify_tile(hd, m, k, n, n_planes, pd, UINT64_MAX) &&
                                  verify_tile_registered(hd, m, k, n, n_planes, pd, UINT64_MAX, dreg, open_weight_block(wd_tree, wd, pd));
                 char what[120];
