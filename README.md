@@ -1,12 +1,16 @@
 > [!NOTE]
-> **This is `llama-dark-pouw`**, a fork of the PrismML llama.cpp line (branch `prism`) that adds **Dark-PoUW**: useful proof-of-work where miners run real model matmuls on encrypted activations. Miners mine without seeing the prompt, and their work is checked over the exact integers before anything is decrypted.
+> **This is `llama-dark-pouw`**, a fork of the PrismML llama.cpp line (branch `prism`). It adds **Dark-PoUW**: useful proof-of-work in which miners run real model matmuls on encrypted activations. A miner never sees the prompt, and its work is checked over the exact integers before anything is decrypted.
 >
-> The work lives on branch **`dark-pouw`**:
-> - `tools/dark-pouw/`: the fused PTQ1_0 Dark-PoUW miner (CPU/NEON, an emulated Metal kernel, a bench, and a result collector), plus a `LLAMA_MUL_MAT_HOOK_LIB` hook that routes every PTQ1_0 matmul through it. It is bit-exact with the Rust reference crate in [emberian/hfhss](https://github.com/emberian/hfhss) (`crates/dark-pouw`): root, noise, tickets, cheater detection and proofs.
-> - `DARK_POUW_ARCHITECTURE.md`: the design, the kernel's dataflow and the security parameters. The CMLWE dimension is coupled to the plane count: ≤5 planes → 2048, 6 → 2560, 7 → 3072, 8 → 3584, 9 → 4096.
-> - `results_dark_pouw_metal.json`: measurements on Ternary Bonsai 2.5 27B (PTQ1_0, with MTP). Dark MTP decoding reaches 76% draft acceptance and runs about 2.5× faster than dark plain decoding, CPU-only so far.
+> The work is on branch **`dark-pouw`**, in `tools/dark-pouw/`:
+> - **The miner.** A fused PTQ1_0 Dark-PoUW miner for CPU (NEON), Vulkan (`dark-pouw-vulkan.cpp`, `dpw_mine.comp`) and Metal (`dark-pouw.metal`, tested on an emulator only). Its root, noise, tickets, cheater detection and proofs are bit-exact with the Rust reference crate in [emberian/hfhss](https://github.com/emberian/hfhss) (`crates/dark-pouw`).
+> - **The hook.** `LLAMA_MUL_MAT_HOOK_LIB` routes every PTQ1_0 matmul of all 64 layers and the LM head through the miner. Winning tiles are verified against a registered weight root, which refuses the stacked-H cheater. A weight is admitted to the registry only above a minimum block rank.
+> - **Nonlinear ops on three custodians** (`DPW_NONLIN=1`, `dark-nonlin-client.cpp`). RMS_NORM, SILU, SWIGLU and SOFT_MAX run on the reference crate's three-custodian service, as separate processes. The client accepts an output only if its MAC check holds. Built and tested; not yet measured.
 >
-> Measured GPU mining (Vulkan, AMD RX 6750 XT) and the client-side verifier are documented at <https://emberian.github.io/hfhss/>.
+> [`DARK_POUW_ARCHITECTURE.md`](DARK_POUW_ARCHITECTURE.md) has the design, the kernel's dataflow, the security parameters and the results. `[Measured]` on Ternary Bonsai 2.5 27B (PTQ1_0 with MTP), all 64 layers and the head dark, on an i9-12900 with an RX 6750 XT (§9.4):
+> - Vulkan miner, 16-row jobs, GPU denoise: 32.8 s per token plain and 15.7 s with MTP (68% acceptance).
+> - Every run's GPU transcript equals the CPU miner's, every settlement is accepted, and the dark output tokens are the stock greedy tokens.
+>
+> The CPU-only runs on an Apple M2 Max are in §8, with raw data in `results_dark_pouw_metal.json`.
 >
 > Everything below is the upstream README.
 
