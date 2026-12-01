@@ -1511,6 +1511,116 @@ int rank_mod_p(const uint8_t * m, int r, uint32_t p) {
     return rank;
 }
 
+bool block_admissible(const uint8_t * block, int r, uint32_t p) {
+    if (r < 16 || r % 4 != 0) {
+        return false;
+    }
+    if (rank_mod_p(block, r, p) < r - RANK_SLACK) {
+        return false;
+    }
+    const int sub = r / 4;
+    const int off_min = (3 * sub) / 4;
+    std::vector<uint8_t> sbuf((size_t) sub * sub);
+    for (int a = 0; a < 4; ++a) {
+        for (int b = 0; b < 4; ++b) {
+            if (a == b) {
+                continue;
+            }
+            for (int row = 0; row < sub; ++row) {
+                memcpy(&sbuf[(size_t) row * sub], &block[(size_t) (a * sub + row) * r + b * sub], (size_t) sub);
+            }
+            if (rank_mod_p(sbuf.data(), sub, p) < off_min) {
+                return false;
+            }
+        }
+    }
+    uint8_t kmat[16 * 16];
+    for (int a = 0; a < 4; ++a) {
+        for (int b = 0; b < 4; ++b) {
+            const int row = 4 * a + b;
+            for (int c = 0; c < 4; ++c) {
+                for (int d = 0; d < 4; ++d) {
+                    kmat[row * 16 + (4 * c + d)] = block[(size_t) (a * sub + c) * r + (b * sub + d)];
+                }
+            }
+        }
+    }
+    return rank_mod_p(kmat, 16, p) >= KRON_MIN_RANK;
+}
+
+digest ptq1_block_leaf_hash(int64_t bl, int64_t bj, const uint8_t * blocks, const int8_t * q) {
+    ts h(ds::LEAF);
+    const uint8_t tag = 'P';
+    h.absorb(&tag, 1).absorb_u32((uint32_t) bl).absorb_u32((uint32_t) bj);
+    h.absorb(blocks, (size_t) R * PTQ1_BLOCK_BYTES);
+    h.absorb(q, (size_t) R);
+    return h.digest_out();
+}
+
+static void extract_ptq1_block(const tern_weight & w, int64_t bl, int64_t bj, std::vector<uint8_t> & blocks, std::vector<int8_t> & q) {
+    const int64_t kt = w.k / R;
+    blocks.resize((size_t) R * PTQ1_BLOCK_BYTES);
+    q.resize((size_t) R);
+    for (int c = 0; c < R; ++c) {
+        const int64_t col = bj * R + c;
+        const size_t idx = (size_t) (col * kt + bl);
+        memcpy(&blocks[(size_t) c * PTQ1_BLOCK_BYTES], w.blocks + idx * PTQ1_BLOCK_BYTES, PTQ1_BLOCK_BYTES);
+        q[c] = w.qs(col, bl);
+    }
+}
+
+registered_ptq1_weight register_weight_ptq1(const tern_weight & w, merkle * tree) {
+    const int64_t kt = w.k / R, nt = w.n / R;
+    std::vector<digest> leaves((size_t) (kt * nt));
+    parallel_for(kt * nt, [&](int64_t idx) {
+        std::vector<uint8_t> blk;
+        std::vector<int8_t> q;
+        extract_ptq1_block(w, idx / nt, idx % nt, blk, q);
+        leaves[(size_t) idx] = ptq1_block_leaf_hash(idx / nt, idx % nt, blk.data(), q.data());
+    });
+    merkle local;
+    merkle & mt = tree ? *tree : local;
+    mt.build(std::move(leaves));
+    return {w.k, w.n, mt.root()};
+}
+
+ptq1_weight_opening open_weight_block_ptq1(const merkle & ptree, const tern_weight & w, const tile_proof & pf) {
+    ptq1_weight_opening o;
+    extract_ptq1_block(w, pf.l, pf.j, o.blocks, o.q);
+    o.path = ptree.path((size_t) pf.l * (size_t) (w.n / R) + (size_t) pf.j);
+    return o;
+}
+
+bool verify_tile_ptq1(const header & h, int64_t m, int64_t k, int64_t n, int n_planes, const tile_proof & pf, uint64_t target,
+                      const registered_ptq1_weight & w, const ptq1_weight_opening & opening) {
+    if (k != w.k || n != w.n || !verify_tile(h, m, k, n, n_planes, pf, target)) {
+        return false;
+    }
+    if (opening.blocks.size() != (size_t) R * PTQ1_BLOCK_BYTES || opening.q.size() != (size_t) R) {
+        return false;
+    }
+    const digest leaf = ptq1_block_leaf_hash(pf.l, pf.j, opening.blocks.data(), opening.q.data());
+    if (!merkle_verify(w.root, leaf, (size_t) pf.l * (size_t) (n / R) + (size_t) pf.j, opening.path)) {
+        return false;
+    }
+    const uint32_t p = PRIMES[pf.t];
+    std::vector<uint8_t> block((size_t) R * R);
+    int8_t tr[R];
+    for (int col = 0; col < R; ++col) {
+        ptq1_0_decode_trits(&opening.blocks[(size_t) col * PTQ1_BLOCK_BYTES], tr);
+        const int sc = opening.q[col];
+        for (int row = 0; row < R; ++row) {
+            block[(size_t) row * R + col] = mod_p((int64_t) tr[row] * sc, p);
+        }
+    }
+    for (int row = 0; row < R; ++row) {
+        if (memcmp(&block[(size_t) row * R + pf.sv * SUB], &pf.b_strip[(size_t) row * SUB], SUB) != 0) {
+            return false;
+        }
+    }
+    return block_admissible(block.data(), R, p);
+}
+
 registered_weight register_weight(const tern_weight & w, int n_planes, merkle * tree) {
     merkle local;
     merkle & mt = tree ? *tree : local;
@@ -1590,7 +1700,7 @@ bool verify_tile_registered(const header & h, int64_t m, int64_t k, int64_t n, i
             memcpy(&block[(size_t) row * R + s * SUB], &strip[(size_t) row * SUB], SUB);
         }
     }
-    return rank_mod_p(block.data(), R, p) >= R - RANK_SLACK;
+    return block_admissible(block.data(), R, p);
 }
 
 // ---------------------------------------------------------------- Freivalds settlement
@@ -1702,7 +1812,188 @@ bool settle_integer_gemm(const int64_t * a, int64_t m, int64_t k, const tern_wei
     return true;
 }
 
-// ---------------------------------------------------------------- Compact-MLWE
+static digest operand_digest_i64(const int64_t * a, int64_t rows, int64_t cols, uint64_t h_bound) {
+    ts h(ds::FREIVALDS);
+    const char * tag = "dark-pouw/signed-operand/v1";
+    h.absorb(tag, strlen(tag)).absorb_u64((uint64_t) rows).absorb_u64((uint64_t) cols).absorb_u64(h_bound);
+    h.absorb(a, (size_t) rows * (size_t) cols * sizeof(int64_t));
+    return h.digest_out();
+}
+
+static digest weight_digest_ptq1(const tern_weight & w) {
+    ts h(ds::FREIVALDS);
+    const char * tag = "dark-pouw/ptq1-weight-digest/v1";
+    const int64_t nb = w.k / R;
+    h.absorb(tag, strlen(tag)).absorb_u64((uint64_t) w.k).absorb_u64((uint64_t) w.n);
+    h.absorb(w.blocks, (size_t) w.n * (size_t) nb * PTQ1_BLOCK_BYTES);
+    if (!w.q.empty()) {
+        h.absorb(w.q.data(), w.q.size());
+    }
+    return h.digest_out();
+}
+
+bool settle_ct_lift(const std::vector<std::vector<uint8_t>> & ct_b, const std::vector<std::vector<uint8_t>> & y_planes,
+                    int n_planes, int64_t t_tok, const tern_weight & w, const digest & root) {
+    if (n_planes < 1 || n_planes > 9 || (int) ct_b.size() < n_planes || (int) y_planes.size() < n_planes) {
+        return false;
+    }
+    const int64_t k = w.k, n = w.n;
+    const int64_t kt = k / R;
+    uint64_t Q = 1;
+    uint64_t inv[9] = {};
+    for (int pl = 0; pl < n_planes; ++pl) {
+        const uint32_t pr = PRIMES[pl];
+        const uint64_t pm = Q % pr;
+        uint64_t iv = 1;
+        for (uint32_t e = pr - 2, b = (uint32_t) pm; e; e >>= 1, b = (uint32_t) ((uint64_t) b * b % pr)) {
+            if (e & 1) iv = iv * b % pr;
+        }
+        inv[pl] = iv;
+        Q *= pr;
+    }
+    const uint64_t H = (Q - 1) / 2;
+    auto crt_centered = [&](const std::vector<std::vector<uint8_t>> & pl, size_t idx) -> int64_t {
+        uint64_t xv = pl[0][idx], P = PRIMES[0];
+        for (int j = 1; j < n_planes; ++j) {
+            const uint32_t pr = PRIMES[j];
+            const uint64_t diff = (pl[j][idx] + pr - xv % pr) % pr;
+            xv += (diff * inv[j] % pr) * P;
+            P *= pr;
+        }
+        return xv > H ? (int64_t) xv - (int64_t) Q : (int64_t) xv;
+    };
+
+    // Public centered ciphertext B_c (T x K) and miner output Y_c (T x N).
+    std::vector<int64_t> bc((size_t) t_tok * k);
+    std::vector<int64_t> yc((size_t) t_tok * n);
+    parallel_for(t_tok, [&](int64_t t) {
+        for (int64_t q = 0; q < k; ++q) bc[(size_t) t * k + q] = crt_centered(ct_b, (size_t) t * k + q);
+        for (int64_t c = 0; c < n; ++c) yc[(size_t) t * n + c] = crt_centered(y_planes, (size_t) t * n + c);
+    });
+
+    // Exact integer quotient lift Z = (B_c W - Y_c) / Q and max column L1 norm of W.
+    std::vector<int64_t> z_lift((size_t) t_tok * n, 0);
+    std::vector<int64_t> col_l1((size_t) n, 0);
+    std::atomic<bool> div_ok{true};
+    parallel_for(n, [&](int64_t col) {
+        int8_t tr[R];
+        int64_t l1 = 0;
+        for (int64_t l = 0; l < kt; ++l) {
+            ptq1_0_decode_trits(w.blocks + (size_t) (col * kt + l) * PTQ1_BLOCK_BYTES, tr);
+            const int sc = w.qs(col, l);
+            const int asc = std::abs(sc);
+            for (int e = 0; e < R; ++e) {
+                if (tr[e] != 0) l1 += asc;
+            }
+        }
+        col_l1[(size_t) col] = l1;
+        for (int64_t t = 0; t < t_tok; ++t) {
+            __int128 acc = 0;
+            const int64_t * brow = &bc[(size_t) t * k];
+            for (int64_t l = 0; l < kt; ++l) {
+                ptq1_0_decode_trits(w.blocks + (size_t) (col * kt + l) * PTQ1_BLOCK_BYTES, tr);
+                const int sc = w.qs(col, l);
+                if (sc == 0) continue;
+                __int128 sb = 0;
+                for (int e = 0; e < R; ++e) {
+                    if (tr[e] == 1) sb += brow[l * R + e];
+                    else if (tr[e] == -1) sb -= brow[l * R + e];
+                }
+                acc += sb * sc;
+            }
+            const __int128 diff = acc - yc[(size_t) t * n + col];
+            if (diff % (__int128) Q != 0) {
+                div_ok = false;
+            }
+            z_lift[(size_t) t * n + col] = (int64_t) (diff / (__int128) Q);
+        }
+    });
+    if (!div_ok) {
+        return false;
+    }
+    int64_t l1_max = 1;
+    for (int64_t v : col_l1) l1_max = std::max(l1_max, v);
+    const int64_t z_max = (l1_max + 1) / 2 + 1;
+    const unsigned __int128 bound = (unsigned __int128) H * (unsigned __int128) l1_max;
+    if (2 * bound >= (unsigned __int128) P61 * M61) {
+        return false;
+    }
+    for (size_t q = 0; q < bc.size(); ++q) {
+        if ((uint64_t) std::llabs(bc[q]) > H) return false;
+    }
+    for (size_t q = 0; q < yc.size(); ++q) {
+        if ((uint64_t) std::llabs(yc[q]) > H || std::llabs(z_lift[q]) > z_max) return false;
+    }
+
+    const digest a_dig = operand_digest_i64(bc.data(), t_tok, k, H);
+    const digest w_dig = weight_digest_ptq1(w);
+    ts h(ds::FREIVALDS);
+    const char * tag = "dark-pouw/ct-lift-settlement/v2";
+    h.absorb(tag, strlen(tag)).absorb(root.data(), 32).absorb(a_dig.data(), 32).absorb(w_dig.data(), 32);
+    h.absorb_u64((uint64_t) t_tok).absorb_u64((uint64_t) k).absorb_u64((uint64_t) n);
+    h.absorb_u64(Q).absorb_u64(H).absorb_u64((uint64_t) z_max);
+    h.absorb(yc.data(), yc.size() * sizeof(int64_t));
+    h.absorb(z_lift.data(), z_lift.size() * sizeof(int64_t));
+    field_stream rd = h.reader();
+
+    const int NPROBE = 3;
+    const uint64_t qs[2] = {P61, M61};
+    std::vector<uint64_t> v[2];
+    for (int qi = 0; qi < 2; ++qi) {
+        v[qi].resize((size_t) n * NPROBE);
+        for (auto & e : v[qi]) e = rd.next_below(qs[qi]);
+    }
+    for (int qi = 0; qi < 2; ++qi) {
+        const uint64_t q = qs[qi];
+        const uint64_t qmod = Q % q;
+        const int64_t band = 256;
+        const int64_t nb = (n + band - 1) / band;
+        std::vector<std::vector<uint64_t>> part((size_t) nb, std::vector<uint64_t>((size_t) k * NPROBE, 0));
+        parallel_for(nb, [&](int64_t b) {
+            int8_t vals[R];
+            auto & pw = part[(size_t) b];
+            for (int64_t row = b * band; row < std::min(n, (b + 1) * band); ++row) {
+                const uint64_t * vr = &v[qi][(size_t) row * NPROBE];
+                for (int64_t l = 0; l < kt; ++l) {
+                    w.decode_block(row, l, vals);
+                    for (int e = 0; e < R; ++e) {
+                        if (vals[e] == 0) continue;
+                        const uint64_t wv = from_i64(vals[e], q);
+                        uint64_t * dst = &pw[(size_t) (l * R + e) * NPROBE];
+                        for (int s = 0; s < NPROBE; ++s) {
+                            dst[s] = addmod(dst[s], mulmod(wv, vr[s], q), q);
+                        }
+                    }
+                }
+            }
+        });
+        std::vector<uint64_t> wv((size_t) k * NPROBE, 0);
+        for (const auto & pw : part) {
+            for (size_t e = 0; e < wv.size(); ++e) wv[e] = addmod(wv[e], pw[e], q);
+        }
+        std::atomic<bool> ok{true};
+        parallel_for(t_tok, [&](int64_t row) {
+            uint64_t lhs[NPROBE] = {}, rhs[NPROBE] = {};
+            for (int64_t c = 0; c < k; ++c) {
+                const uint64_t av = from_i64(bc[(size_t) row * k + c], q);
+                for (int s = 0; s < NPROBE; ++s) lhs[s] = addmod(lhs[s], mulmod(av, wv[(size_t) c * NPROBE + s], q), q);
+            }
+            for (int64_t c = 0; c < n; ++c) {
+                const uint64_t yv = from_i64(yc[(size_t) row * n + c], q);
+                const uint64_t zv = from_i64(z_lift[(size_t) row * n + c], q);
+                const uint64_t xv = addmod(yv, mulmod(qmod, zv, q), q);
+                for (int s = 0; s < NPROBE; ++s) rhs[s] = addmod(rhs[s], mulmod(xv, v[qi][(size_t) c * NPROBE + s], q), q);
+            }
+            for (int s = 0; s < NPROBE; ++s) {
+                if (lhs[s] != rhs[s]) ok = false;
+            }
+        });
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
 
 void tern_weight_decode_all(const tern_weight & w, std::vector<int8_t> & out) {
     out.resize((size_t) w.n * w.k);
@@ -1749,6 +2040,8 @@ bool cmlwe_keygen(cmlwe_key & key, int64_t k, int d, const cipher_params & cp, c
     key.cp = cp;
     key.rows_used = 0;
     key.batches = 0;
+    static std::atomic<uint64_t> g_key_gen{1};
+    key.gen = g_key_gen.fetch_add(1);
     for (int party = 0; party < 3; ++party) {
         auto & st = key.st[party];
         st.assign((size_t) k * d, 0);
@@ -1766,6 +2059,46 @@ bool cmlwe_keygen(cmlwe_key & key, int64_t k, int d, const cipher_params & cp, c
     return true;
 }
 
+void cmlwe_precompute_hints(const cmlwe_key & key, const tern_weight & w, cmlwe_hints & hints) {
+    GGML_ASSERT(key.k == w.k && key.d > 0);
+    const int d = key.d;
+    const int64_t n = w.n, kt = w.k / R;
+    hints.key_gen = key.gen;
+    hints.d = d;
+    hints.n = n;
+    for (int party = 0; party < 3; ++party) {
+        hints.u[party].assign((size_t) n * d, 0);
+        const int8_t * st = key.st[party].data(); // K x d
+        int32_t * out = hints.u[party].data();    // N x d
+        parallel_for(n, [&](int64_t col) {
+            int32_t * dst = &out[(size_t) col * d];
+            std::vector<int16_t> blk_acc((size_t) d);
+            int8_t tr[R];
+            for (int64_t l = 0; l < kt; ++l) {
+                const int32_t sc = w.qs(col, l);
+                if (sc == 0) continue;
+                ptq1_0_decode_trits(w.blocks + (size_t) (col * kt + l) * PTQ1_BLOCK_BYTES, tr);
+                std::fill(blk_acc.begin(), blk_acc.end(), 0);
+                for (int e = 0; e < R; ++e) {
+                    const int8_t tv = tr[e];
+                    if (tv == 0) continue;
+                    const int8_t * srow = &st[(size_t) (l * R + e) * d];
+                    if (tv == 1) {
+                        for (int dd = 0; dd < d; ++dd) blk_acc[dd] += srow[dd];
+                    } else {
+                        for (int dd = 0; dd < d; ++dd) blk_acc[dd] -= srow[dd];
+                    }
+                }
+                if (sc == 1) {
+                    for (int dd = 0; dd < d; ++dd) dst[dd] += blk_acc[dd];
+                } else {
+                    for (int dd = 0; dd < d; ++dd) dst[dd] += (int32_t) blk_acc[dd] * sc;
+                }
+            }
+        });
+    }
+}
+
 bool cmlwe_encrypt(cmlwe_key & key, const int32_t * x, int64_t t_tok, const digest & seed_a, const digest seed_e[3], const digest & seed_m, cmlwe_ct & ct) {
     if (key.rows_used + (uint64_t) t_tok > CMLWE_SAMPLE_CAP || !cmlwe_d_lwe_refusal(key.d, key.cp.n_planes).empty()) {
         return false;
@@ -1779,7 +2112,8 @@ bool cmlwe_encrypt(cmlwe_key & key, const int32_t * x, int64_t t_tok, const dige
     ct.batch = key.batches++;
 
     // public A, row by row
-    std::vector<uint64_t> a((size_t) t_tok * d);
+    ct.a.resize((size_t) t_tok * d);
+    auto & a = ct.a;
     parallel_for(t_tok, [&](int64_t t) {
         ts h(ds::KEYGEN);
         const char * tag = "compact_mlwe_a";
@@ -1861,10 +2195,133 @@ bool cmlwe_encrypt(cmlwe_key & key, const int32_t * x, int64_t t_tok, const dige
     return true;
 }
 
-void cmlwe_decrypt(const cmlwe_key & key, const cmlwe_ct & ct, const tern_weight & w, const std::vector<std::vector<uint8_t>> & y, std::vector<int64_t> & z, cmlwe_dec_timing & tm, const int8_t * w_i8) {
+static void hint_partial_mod_q(const uint64_t * a, const int32_t * u_nd, int d, int64_t t_tok, int64_t n, uint64_t Q, uint64_t * out) {
+    // Split 56-bit A into two 28-bit int32 limbs when Q < 2^56 (planes <= 7) for SIMD int32->int64 accumulation.
+    const bool two_limb = Q < (1ULL << 56);
+    std::vector<int32_t> alo, ahi;
+    if (two_limb) {
+        alo.resize((size_t) t_tok * d);
+        ahi.resize((size_t) t_tok * d);
+        for (size_t i = 0; i < (size_t) t_tok * d; ++i) {
+            alo[i] = (int32_t) (a[i] & 0x0fffffffULL);
+            ahi[i] = (int32_t) (a[i] >> 28);
+        }
+    }
+    const int64_t chunk = 64;
+    const int64_t nb = (n + chunk - 1) / chunk;
+    parallel_for(t_tok * nb, [&](int64_t task) {
+        const int64_t t = task / nb;
+        const int64_t b = task % nb;
+        const int64_t c0 = b * chunk, c1 = std::min(n, c0 + chunk);
+        if (two_limb) {
+            const int32_t * lr = &alo[(size_t) t * d];
+            const int32_t * hr = &ahi[(size_t) t * d];
+            int64_t c = c0;
+            for (; c + 3 < c1; c += 4) {
+                const int32_t * u0 = &u_nd[(size_t) (c + 0) * d];
+                const int32_t * u1 = &u_nd[(size_t) (c + 1) * d];
+                const int32_t * u2 = &u_nd[(size_t) (c + 2) * d];
+                const int32_t * u3 = &u_nd[(size_t) (c + 3) * d];
+                int64_t l0 = 0, h0 = 0, l1 = 0, h1 = 0, l2 = 0, h2 = 0, l3 = 0, h3 = 0;
+                for (int dd = 0; dd < d; ++dd) {
+                    const int64_t al = lr[dd], ah = hr[dd];
+                    l0 += al * u0[dd]; h0 += ah * u0[dd];
+                    l1 += al * u1[dd]; h1 += ah * u1[dd];
+                    l2 += al * u2[dd]; h2 += ah * u2[dd];
+                    l3 += al * u3[dd]; h3 += ah * u3[dd];
+                }
+                const int64_t ls[4] = {l0, l1, l2, l3}, hs[4] = {h0, h1, h2, h3};
+                for (int j = 0; j < 4; ++j) {
+                    __int128 acc = (__int128) ls[j] + ((__int128) hs[j] << 28);
+                    __int128 rem = acc % (__int128) Q;
+                    if (rem < 0) rem += (__int128) Q;
+                    out[(size_t) t * n + c + j] = (uint64_t) rem;
+                }
+            }
+            for (; c < c1; ++c) {
+                const int32_t * urow = &u_nd[(size_t) c * d];
+                int64_t l0 = 0, h0 = 0;
+                for (int dd = 0; dd < d; ++dd) {
+                    l0 += (int64_t) lr[dd] * urow[dd];
+                    h0 += (int64_t) hr[dd] * urow[dd];
+                }
+                __int128 acc = (__int128) l0 + ((__int128) h0 << 28);
+                __int128 rem = acc % (__int128) Q;
+                if (rem < 0) rem += (__int128) Q;
+                out[(size_t) t * n + c] = (uint64_t) rem;
+            }
+        } else {
+            const uint64_t * arow = &a[(size_t) t * d];
+            for (int64_t c = c0; c < c1; ++c) {
+                const int32_t * urow = &u_nd[(size_t) c * d];
+                __int128 acc = 0;
+                for (int dd = 0; dd < d; ++dd) {
+                    acc += (__int128) arow[dd] * (__int128) urow[dd];
+                }
+                __int128 rem = acc % (__int128) Q;
+                if (rem < 0) rem += (__int128) Q;
+                out[(size_t) t * n + c] = (uint64_t) rem;
+            }
+        }
+    });
+}
+
+void cmlwe_decrypt(const cmlwe_key & key, const cmlwe_ct & ct, const tern_weight & w, const std::vector<std::vector<uint8_t>> & y,
+                   std::vector<int64_t> & z, cmlwe_dec_timing & tm, const int8_t * w_i8, const cmlwe_hints * hints) {
     const int np = key.cp.n_planes;
     const int64_t t_tok = ct.t_tok, k = w.k, n = w.n, t4 = (t_tok + 3) / 4 * 4;
+    const uint64_t Q = key.cp.q;
+    const int64_t delta = (int64_t) key.cp.delta;
+    const bool use_hints = hints && hints->key_gen == key.gen && hints->d == key.d && hints->n == n && ct.a.size() == (size_t) t_tok * key.d;
     double t0 = now_ms();
+    if (use_hints) {
+        const size_t len = (size_t) t_tok * n;
+        std::array<std::vector<uint64_t>, 3> part;
+        for (int p = 0; p < 3; ++p) {
+            part[p].resize(len);
+            hint_partial_mod_q(ct.a.data(), hints->u[p].data(), key.d, t_tok, n, Q, part[p].data());
+        }
+        tm.custodian_ms = now_ms() - t0;
+        t0 = now_ms();
+        uint64_t inv[9] = {};
+        {
+            uint64_t P = 1;
+            for (int pl = 0; pl < np; ++pl) {
+                const uint32_t pr = PRIMES[pl];
+                const uint64_t pm = P % pr;
+                uint64_t iv = 1;
+                for (uint32_t e = pr - 2, b = (uint32_t) pm; e; e >>= 1, b = (uint32_t) ((uint64_t) b * b % pr)) {
+                    if (e & 1) iv = iv * b % pr;
+                }
+                inv[pl] = iv;
+                P *= pr;
+            }
+        }
+        z.resize(len);
+        const int64_t chunk = 256;
+        const int64_t nb = (n + chunk - 1) / chunk;
+        parallel_for(t_tok * nb, [&](int64_t task) {
+            const int64_t t = task / nb, b = task % nb;
+            const int64_t c0 = b * chunk, c1 = std::min(n, c0 + chunk);
+            for (int64_t c = c0; c < c1; ++c) {
+                const size_t q = (size_t) t * n + c;
+                uint64_t yv = y[0][q], P = PRIMES[0];
+                for (int pl = 1; pl < np; ++pl) {
+                    const uint32_t pr = PRIMES[pl];
+                    const uint64_t diff = (y[pl][q] + pr - yv % pr) % pr;
+                    yv += (diff * inv[pl] % pr) * P;
+                    P *= pr;
+                }
+                const unsigned __int128 ps = (unsigned __int128) part[0][q] + part[1][q] + part[2][q];
+                const uint64_t pmod = (uint64_t) (ps % Q);
+                const uint64_t xv = yv >= pmod ? yv - pmod : yv + Q - pmod;
+                const int64_t cv = xv > Q / 2 ? (int64_t) xv - (int64_t) Q : (int64_t) xv;
+                z[q] = cv >= 0 ? (cv + delta / 2) / delta : -((-cv + delta / 2) / delta);
+            }
+        });
+        tm.combine_ms = now_ms() - t0;
+        return;
+    }
     std::vector<int8_t> wdec;
     if (!w_i8) {
         tern_weight_decode_all(w, wdec);
@@ -1908,8 +2365,6 @@ void cmlwe_decrypt(const cmlwe_key & key, const cmlwe_ct & ct, const tern_weight
             P *= pr;
         }
     }
-    const uint64_t Q = key.cp.q;
-    const int64_t delta = (int64_t) key.cp.delta;
     z.resize((size_t) t_tok * n);
     parallel_for(t_tok, [&](int64_t t) {
         for (int64_t c = 0; c < n; ++c) {
@@ -2031,21 +2486,64 @@ std::array<uint64_t, 3> joint_round::round_entry(size_t idx, const uint64_t u[3]
     return out;
 }
 
-cipher_params choose_params_3pc(int64_t k, int L, int x_max, int e_max) {
-    const double noise = (double) e_max * k * L;
-    uint32_t db = 1;
-    while ((double) (1ULL << db) <= 4.0 * noise) {
+static cipher_params choose_params_3pc_bounds(int64_t k, double col_l2sq_max, double col_l1_max, int wmax, int x_max, int e_max, int64_t entries) {
+    // Bernstein tail for e = e_0 + e_1 + e_2 (Var(e_k) = 3/4, |e_k| <= e_max) targeting fail <= 2^-64 per batch.
+    const double t_log = std::log(2.0) * (65.0 + std::log2((double) std::max<int64_t>(entries, 1)));
+    const double var = 0.75 * std::max(col_l2sq_max, 1.0);
+    const double m_term = (double) e_max * std::max(wmax, 1);
+    const double half_b = m_term * t_log / 3.0;
+    const double tau = half_b + std::sqrt(half_b * half_b + 2.0 * var * t_log);
+    uint32_t db = 2;
+    while ((double) (1ULL << db) <= 4.0 * tau) {
         ++db;
     }
-    const uint64_t m_bias = (uint64_t) k * (uint64_t) x_max * (uint64_t) L;
+    const double cs_bound = (double) x_max * std::sqrt((double) k) * std::sqrt(std::max(col_l2sq_max, 1.0));
+    const double l1_bound = (double) x_max * std::max(col_l1_max, 1.0);
+    const uint64_t m_bias = std::max<uint64_t>(1, (uint64_t) std::ceil(std::min(l1_bound, cs_bound)));
     uint64_t q = 1;
     for (int n = 1; n <= 9; ++n) {
         q *= PRIMES[n - 1];
         if (joint_round::refusal(q, db, m_bias).empty() && joint_round(q, db, m_bias).msg_max() >= (int64_t) m_bias) {
-            return {n, q, 1ULL << db};
+            return {n, q, 1ULL << db, m_bias};
         }
     }
-    GGML_ABORT("dark-pouw: no plane count covers the 3-party combine at K=%lld L=%d", (long long) k, L);
+    GGML_ABORT("dark-pouw: no plane count covers the 3-party combine at K=%lld wmax=%d", (long long) k, wmax);
+}
+
+cipher_params choose_params_3pc(int64_t k, int L, int x_max, int e_max) {
+    return choose_params_3pc_bounds(k, (double) k * (double) L * (double) L, (double) k * (double) L, L, x_max, e_max, 65536);
+}
+
+cipher_params choose_params_3pc_weight(const tern_weight & w, int x_max, int e_max, int64_t entries) {
+    const int64_t kt = w.k / R;
+    std::vector<double> l2s((size_t) w.n, 0.0), l1s((size_t) w.n, 0.0);
+    std::vector<int> wmaxs((size_t) w.n, 1);
+    parallel_for(w.n, [&](int64_t col) {
+        int8_t tr[R];
+        double s2 = 0.0, s1 = 0.0;
+        int wm = 1;
+        for (int64_t l = 0; l < kt; ++l) {
+            const int sc = std::abs((int) w.qs(col, l));
+            if (sc == 0) continue;
+            wm = std::max(wm, sc);
+            ptq1_0_decode_trits(w.blocks + (size_t) (col * kt + l) * PTQ1_BLOCK_BYTES, tr);
+            int nnz = 0;
+            for (int e = 0; e < R; ++e) nnz += tr[e] != 0;
+            s1 += (double) nnz * sc;
+            s2 += (double) nnz * sc * sc;
+        }
+        l2s[(size_t) col] = s2;
+        l1s[(size_t) col] = s1;
+        wmaxs[(size_t) col] = wm;
+    });
+    double max_l2 = 1.0, max_l1 = 1.0;
+    int wmax = 1;
+    for (int64_t c = 0; c < w.n; ++c) {
+        max_l2 = std::max(max_l2, l2s[(size_t) c]);
+        max_l1 = std::max(max_l1, l1s[(size_t) c]);
+        wmax = std::max(wmax, wmaxs[(size_t) c]);
+    }
+    return choose_params_3pc_bounds(w.k, max_l2, max_l1, wmax, x_max, e_max, entries);
 }
 
 // Custodian p's partials G_p W of every plane (T x N residues each), in one pass over W: its n_planes T rows stacked.
@@ -2090,20 +2588,16 @@ struct garner {
 };
 
 bool cmlwe_decrypt_3pc(const cmlwe_key & key, const cmlwe_ct & ct, const tern_weight & w, const std::vector<std::vector<uint8_t>> & y,
-                       const digest & mask_seed, cmlwe_shares & sh, std::vector<int64_t> & z_client, cmlwe_dec_timing & tm, const int8_t * w_i8) {
+                       const digest & mask_seed, cmlwe_shares & sh, std::vector<int64_t> & z_client, cmlwe_dec_timing & tm,
+                       const int8_t * w_i8, const cmlwe_hints * hints) {
     const int np = key.cp.n_planes;
     const int64_t t_tok = ct.t_tok, k = w.k, n = w.n;
     const uint64_t Q = key.cp.q;
     const size_t len = (size_t) t_tok * n;
-    std::vector<int8_t> wdec;
-    if (!w_i8) {
-        tern_weight_decode_all(w, wdec);
-        w_i8 = wdec.data();
-    }
     uint32_t db = 0;
     while ((1ULL << db) < key.cp.delta) ++db;
     GGML_ASSERT((1ULL << db) == key.cp.delta);
-    const uint64_t m_bias = (uint64_t) k * 127u * 127u; // |X| <= 127, |W_int| <= 127 (tern_weight_set_scales)
+    const uint64_t m_bias = key.cp.m_bias ? key.cp.m_bias : (uint64_t) k * 127u * 127u;
     const std::string why = joint_round::refusal(Q, db, m_bias);
     if (!why.empty()) {
         GGML_ABORT("dark-pouw: 3-party combine refused for K=%lld (%s); keys must come from choose_params_3pc", (long long) k, why.c_str());
@@ -2111,22 +2605,46 @@ bool cmlwe_decrypt_3pc(const cmlwe_key & key, const cmlwe_ct & ct, const tern_we
     const joint_round jr(Q, db, m_bias);
     GGML_ASSERT(jr.msg_max() >= (int64_t) m_bias);
     const garner crt(np);
+    const bool use_hints = hints && hints->key_gen == key.gen && hints->d == key.d && hints->n == n && ct.a.size() == (size_t) t_tok * key.d;
 
-    // custodian p: its partials per plane, CRT, negate; custodian 0 adds CRT(Y) and the public offset
     double t0 = now_ms();
     std::array<std::vector<uint64_t>, 3> u;
-    for (int p = 0; p < 3; ++p) {
-        std::vector<std::vector<uint8_t>> part;
-        custodian_partials(ct, p, np, k, n, w_i8, part);
-        u[p].resize(len);
-        parallel_for(t_tok, [&](int64_t t) {
-            for (int64_t c = 0; c < n; ++c) {
-                const size_t q = (size_t) t * n + c;
-                uint64_t v = (Q - crt(part, q)) % Q;
-                if (p == 0) v = (uint64_t) (((unsigned __int128) v + crt(y, q) + jr.offset()) % Q);
-                u[p][q] = v;
-            }
-        });
+    if (use_hints) {
+        for (int p = 0; p < 3; ++p) {
+            u[p].resize(len);
+            hint_partial_mod_q(ct.a.data(), hints->u[p].data(), key.d, t_tok, n, Q, u[p].data());
+            const int64_t chunk = 256;
+            const int64_t nb = (n + chunk - 1) / chunk;
+            parallel_for(t_tok * nb, [&](int64_t task) {
+                const int64_t t = task / nb, b = task % nb;
+                const int64_t c0 = b * chunk, c1 = std::min(n, c0 + chunk);
+                for (int64_t c = c0; c < c1; ++c) {
+                    const size_t q = (size_t) t * n + c;
+                    uint64_t v = u[p][q] == 0 ? 0 : Q - u[p][q];
+                    if (p == 0) v = (uint64_t) (((unsigned __int128) v + crt(y, q) + jr.offset()) % Q);
+                    u[p][q] = v;
+                }
+            });
+        }
+    } else {
+        std::vector<int8_t> wdec;
+        if (!w_i8) {
+            tern_weight_decode_all(w, wdec);
+            w_i8 = wdec.data();
+        }
+        for (int p = 0; p < 3; ++p) {
+            std::vector<std::vector<uint8_t>> part;
+            custodian_partials(ct, p, np, k, n, w_i8, part);
+            u[p].resize(len);
+            parallel_for(t_tok, [&](int64_t t) {
+                for (int64_t c = 0; c < n; ++c) {
+                    const size_t q = (size_t) t * n + c;
+                    uint64_t v = (Q - crt(part, q)) % Q;
+                    if (p == 0) v = (uint64_t) (((unsigned __int128) v + crt(y, q) + jr.offset()) % Q);
+                    u[p][q] = v;
+                }
+            });
+        }
     }
     tm.custodian_ms = now_ms() - t0;
 

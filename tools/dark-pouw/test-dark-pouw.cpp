@@ -206,6 +206,15 @@ int main(int argc, char ** argv) {
         const weight_opening w_open = open_weight_block(w_tree, w, pf);
         check(verify_tile(h, m, k, n, n_planes, pf, target) == (po.st.winners > 0), "best tile verifies at the committed target iff it wins");
         check(verify_tile_registered(h, m, k, n, n_planes, pf, UINT64_MAX, w_reg, w_open), "best tile's block opens against the registered weight");
+        {
+            merkle ptree;
+            const registered_ptq1_weight preg = register_weight_ptq1(w, &ptree);
+            const ptq1_weight_opening popen = open_weight_block_ptq1(ptree, w, pf);
+            check(verify_tile_ptq1(h, m, k, n, n_planes, pf, UINT64_MAX, preg, popen), "PTQ1_0-native weight binding accepts honest block");
+            ptq1_weight_opening pbad = popen;
+            pbad.blocks[0] ^= 1;
+            check(!verify_tile_ptq1(h, m, k, n, n_planes, pf, UINT64_MAX, preg, pbad), "#tooth: PTQ1_0-native binding rejects tampered block");
+        }
         tile_proof bad = pf;
         bad.a_strip[3] = (uint8_t) ((bad.a_strip[3] + 1) % PRIMES[t]);
         check(!verify_tile(h, m, k, n, n_planes, bad, UINT64_MAX), "tampered proof rejected");
@@ -244,6 +253,19 @@ int main(int argc, char ** argv) {
         {
             uint8_t d3[9] = {1, 0, 0, 0, 1, 0, 0, 0, 251};
             check(rank_mod_p(d3, 3, 251) == 2, "rank_mod_p reduces entries: diag(1, 1, 251) has rank 2 mod 251");
+            // #tooth: block_admissible rejects diag, I + u v^T, permutation, and Walsh-Hadamard H_128
+            std::vector<uint8_t> diag(R * R, 0), shift(R * R, 0), perm(R * R, 0), had(R * R, 0);
+            for (int rr = 0; rr < R; ++rr) {
+                diag[(size_t) rr * R + rr] = 1;
+                perm[(size_t) rr * R + ((rr * 5 + 3) % R)] = 1;
+                for (int cc = 0; cc < R; ++cc) {
+                    shift[(size_t) rr * R + cc] = (uint8_t) (((rr + 1) * (cc + 2) + (rr == cc)) % 251);
+                    had[(size_t) rr * R + cc] = (__builtin_popcount(rr & cc) & 1) ? 250 : 1;
+                }
+            }
+            check(!block_admissible(diag.data(), R, 251) && !block_admissible(shift.data(), R, 251) &&
+                  !block_admissible(perm.data(), R, 251) && !block_admissible(had.data(), R, 251),
+                  "#tooth: block_admissible rejects diag, I + u v^T, permutation, and H_128");
         }
         registered_weight other = w_reg;
         other.n_planes = n_planes - 1;

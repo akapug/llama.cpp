@@ -17,12 +17,12 @@ static void check(bool ok, const char * what) {
 }
 
 static void d_lwe_table() {
-    const int want[10] = {0, 2048, 2048, 2048, 2048, 2048, 2560, 3072, 3584, 4096};
+    const int want[10] = {0, 2560, 2560, 2560, 2560, 2560, 2560, 3072, 3584, 4096};
     bool exact = true;
     for (int np = 1; np <= 9; ++np) {
         exact &= min_secure_d_lwe(np) == want[np] && cmlwe_d_lwe_refusal(want[np], np).empty();
     }
-    check(exact, "min_secure_d_lwe: planes <= 5 -> 2048, 6 -> 2560, 7 -> 3072, 8 -> 3584, 9 -> 4096, each accepted");
+    check(exact, "min_secure_d_lwe: planes <= 6 -> 2560 (classical & quantum >= 128b), 7 -> 3072, 8 -> 3584, 9 -> 4096");
 
     bool below = true;
     for (int np = 1; np <= 9; ++np) {
@@ -173,16 +173,21 @@ static void round_trip_3pc(int64_t K) {
     tern_weight w;
     w.n = N; w.k = K; w.blocks = blocks.data();
     tern_weight_set_scales(w, 127);
-    const cipher_params cp = choose_params_3pc(K, 127);
+    const cipher_params cp = choose_params_3pc_weight(w);
     const cipher_params c1 = choose_params(K, 127);
     const int d = min_secure_d_lwe(cp.n_planes);
-    printf("K=%lld 3-party combine: %d planes, delta=2^%d (single-party rounding: %d planes, delta=2^%d), d_lwe=%d\n", (long long) K, cp.n_planes,
-           (int) std::log2((double) cp.delta), c1.n_planes, (int) std::log2((double) c1.delta), d);
-    check(cp.delta >= 4 * 3ull * (uint64_t) K * 127 && cp.delta == 2 * c1.delta, "3-party delta > 4 e_max K L, twice the single-party delta");
+    printf("K=%lld 3-party combine (Bernstein): %d planes, delta=2^%d, m_bias=%llu (worst-case single: %d planes, delta=2^%d), d_lwe=%d\n",
+           (long long) K, cp.n_planes, (int) std::log2((double) cp.delta), (unsigned long long) cp.m_bias, c1.n_planes, (int) std::log2((double) c1.delta), d);
+    check(cp.n_planes <= (K <= 5120 ? 6 : 7), "Bernstein + Cauchy-Schwarz sizing saves >= 1 plane (6 at K<=5120, 7 at K=17408 L=127)");
+    // Also verify L=1 pure ternary fits in 5 planes at d_lwe = 2560 (classical & quantum >= 128b) even at K=17408!
+    const cipher_params cp_l1 = choose_params_3pc(K, 1);
+    check(cp_l1.n_planes <= 5 && min_secure_d_lwe(cp_l1.n_planes) == 2560, "L=1 ternary fits in <= 5 planes at quantum-safe d_lwe=2560");
     cmlwe_key key;
     digest seed{};
     seed[0] = 21;
     check(cmlwe_keygen(key, K, d, cp, seed), "cmlwe_keygen for the 3-party parameters");
+    cmlwe_hints hints;
+    cmlwe_precompute_hints(key, w, hints);
     std::vector<int32_t> x((size_t) T * K);
     for (auto & v : x) v = (int32_t) (rng() % 255) - 127;
     digest sa{}, se[3] = {}, sm{};
@@ -201,12 +206,33 @@ static void round_trip_3pc(int64_t K) {
     h.root = jb.tree.root();
     std::vector<std::vector<uint8_t>> y(cp.n_planes);
     for (int t = 0; t < cp.n_planes; ++t) y[t] = solve_plane_cpu(jb, h, t, UINT64_MAX >> 8, transcript::product_tile, true, T).c;
+    // Public ciphertext settlement BEFORE decryption (zero cleartext x/z).
+    check(settle_ct_lift(ct.b, y, cp.n_planes, T, w, h.root), "public ciphertext settlement v2 accepts honest miner output before decrypt");
+    {
+        auto y_bad = y;
+        y_bad[0][0] = (uint8_t) ((y_bad[0][0] + 1) % PRIMES[0]);
+        check(!settle_ct_lift(ct.b, y_bad, cp.n_planes, T, w, h.root), "#tooth: public ciphertext settlement rejects +1 tampered miner output");
+    }
     digest ms{};
     ms[5] = 0x33;
-    cmlwe_shares sh;
-    std::vector<int64_t> z;
-    cmlwe_dec_timing tm;
-    check(cmlwe_decrypt_3pc(key, ct, w, y, ms, sh, z, tm), "3-party combine in the message window");
+    cmlwe_shares sh, sh_hint;
+    std::vector<int64_t> z, z_hint;
+    cmlwe_dec_timing tm, tm_hint;
+    check(cmlwe_decrypt_3pc(key, ct, w, y, ms, sh, z, tm), "3-party combine (no hints) in the message window");
+    check(cmlwe_decrypt_3pc(key, ct, w, y, ms, sh_hint, z_hint, tm_hint, nullptr, &hints), "3-party combine (mod-Q hints U_p = S_p W) in window");
+    check(z == z_hint && sh.z == sh_hint.z, "hint-based mod-Q decrypt matches plane-wise decrypt bit-for-bit");
+    printf("  custodian decrypt ms: plane-wise %.2f vs hints %.2f (%.1fx faster)\n", tm.custodian_ms, tm_hint.custodian_ms,
+           tm_hint.custodian_ms > 0 ? tm.custodian_ms / tm_hint.custodian_ms : 0.0);
+    // #tooth: corrupted hint shifts result out of window or breaks settlement
+    {
+        cmlwe_hints bad_h = hints;
+        bad_h.u[1][0] += 1;
+        cmlwe_shares shb;
+        std::vector<int64_t> zb;
+        cmlwe_dec_timing tmb;
+        const bool ok_b = cmlwe_decrypt_3pc(key, ct, w, y, ms, shb, zb, tmb, nullptr, &bad_h);
+        check(!ok_b || zb != z, "#tooth: corrupted custodian hint changes output or leaves window");
+    }
     std::vector<int8_t> wi;
     tern_weight_decode_all(w, wi);
     int64_t bad = 0, share_eq = 0;
