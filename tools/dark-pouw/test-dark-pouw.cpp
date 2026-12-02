@@ -253,19 +253,32 @@ int main(int argc, char ** argv) {
         {
             uint8_t d3[9] = {1, 0, 0, 0, 1, 0, 0, 0, 251};
             check(rank_mod_p(d3, 3, 251) == 2, "rank_mod_p reduces entries: diag(1, 1, 251) has rank 2 mod 251");
-            // #tooth: block_admissible rejects diag, I + u v^T, permutation, and Walsh-Hadamard H_128
-            std::vector<uint8_t> diag(R * R, 0), shift(R * R, 0), perm(R * R, 0), had(R * R, 0);
+            // #tooth: block_admissible rejects diag, banded, I + u v^T, permutation, Walsh-Hadamard H_128,
+            // and fine-grained Kronecker products B_64 (x) H_2 and B_32 (x) H_4
+            std::vector<uint8_t> diag(R * R, 0), banded(R * R, 0), shift(R * R, 0), perm(R * R, 0), had(R * R, 0);
+            std::vector<uint8_t> kron64x2(R * R, 0), kron32x4(R * R, 0);
+            xs kg{0xCAFEBABE12345678ULL};
+            uint8_t b64[64 * 64], b32[32 * 32];
+            for (auto & v : b64) v = (uint8_t) (1 + kg.next() % 250);
+            for (auto & v : b32) v = (uint8_t) (1 + kg.next() % 250);
             for (int rr = 0; rr < R; ++rr) {
                 diag[(size_t) rr * R + rr] = 1;
                 perm[(size_t) rr * R + ((rr * 5 + 3) % R)] = 1;
                 for (int cc = 0; cc < R; ++cc) {
+                    if (std::abs(rr - cc) <= 16) banded[(size_t) rr * R + cc] = (uint8_t) (1 + ((rr * 7 + cc * 3) % 250));
                     shift[(size_t) rr * R + cc] = (uint8_t) (((rr + 1) * (cc + 2) + (rr == cc)) % 251);
                     had[(size_t) rr * R + cc] = (__builtin_popcount(rr & cc) & 1) ? 250 : 1;
+                    const uint32_t h2 = ((rr & 1) & (cc & 1)) ? 250u : 1u;
+                    kron64x2[(size_t) rr * R + cc] = (uint8_t) ((b64[(rr / 2) * 64 + (cc / 2)] * h2) % 251);
+                    const uint32_t h4 = (__builtin_popcount((rr & 3) & (cc & 3)) & 1) ? 250u : 1u;
+                    kron32x4[(size_t) rr * R + cc] = (uint8_t) ((b32[(rr / 4) * 32 + (cc / 4)] * h4) % 251);
                 }
             }
-            check(!block_admissible(diag.data(), R, 251) && !block_admissible(shift.data(), R, 251) &&
-                  !block_admissible(perm.data(), R, 251) && !block_admissible(had.data(), R, 251),
-                  "#tooth: block_admissible rejects diag, I + u v^T, permutation, and H_128");
+            check(!block_admissible(diag.data(), R, 251) && !block_admissible(banded.data(), R, 251) &&
+                  !block_admissible(shift.data(), R, 251) && !block_admissible(perm.data(), R, 251) &&
+                  !block_admissible(had.data(), R, 251) && !block_admissible(kron64x2.data(), R, 251) &&
+                  !block_admissible(kron32x4.data(), R, 251),
+                  "#tooth: block_admissible rejects diag, banded, I + u v^T, permutation, H_128, B_64(x)H_2, and B_32(x)H_4");
         }
         registered_weight other = w_reg;
         other.n_planes = n_planes - 1;

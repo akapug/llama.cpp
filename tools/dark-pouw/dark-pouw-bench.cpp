@@ -188,7 +188,7 @@ int main(int argc, char ** argv) {
         double t0 = now_ms();
         if (L > 1) tern_weight_set_scales(lw.w, L);
         const double t_scales = now_ms() - t0;
-        const cipher_params cp = choose_params(K, L);
+        const cipher_params cp = choose_params_3pc(K, L);
         t0 = now_ms();
         const std::vector<digest> wl = weight_leaves(lw.w, cp.n_planes);
         merkle_suffix wtree;
@@ -322,18 +322,21 @@ int main(int argc, char ** argv) {
                     }
                     denoise_paths_agree = c_rank == c_rows && c_rank == c && (!jb.w_i8 || c_fused[0] == c_rows);
 #ifdef DPW_HAVE_GPU
-                    if (g && gpu_async(g)) {
+                    if (g) {
                         // the miner's (A' - A) W on the GPU (W-only product) against the CPU int8 GEMM
-                        const int64_t md = (T + SUB - 1) / SUB * SUB;
-                        std::vector<uint8_t> dbuf((size_t) md * K, 0), dwg;
+                        const int64_t md2 = (T + gpu_row_multiple(g) - 1) / gpu_row_multiple(g) * gpu_row_multiple(g);
+                        std::vector<uint8_t> dbuf((size_t) md2 * K, 0), dwg;
                         denoise_d_rows(jb, pp, t, T, dbuf.data());
                         mine_stats su;
                         gpu_run run;
                         std::string err;
                         double best_ms = 1e30;
                         for (int r = 0; r < reps; ++r) {
-                            if (!gpu_mine_plane_begin(g, 0, gw, md, K, N, t, h, dbuf.data(), dbuf.data(), pp.nz.fr.data(), 0, GPU_WONLY, T, err) ||
-                                !gpu_mine_plane_end(g, 0, dwg, su, nullptr, run, err)) {
+                            const bool ok_w = gpu_async(g)
+                                ? (gpu_mine_plane_begin(g, 0, gw, md2, K, N, t, h, dbuf.data(), dbuf.data(), pp.nz.fr.data(), 0, GPU_WONLY, T, err) &&
+                                   gpu_mine_plane_end(g, 0, dwg, su, nullptr, run, err))
+                                : gpu_mine_plane(g, gw, md2, K, N, t, h, dbuf.data(), dbuf.data(), pp.nz.fr.data(), 0, GPU_WONLY, T, dwg, su, nullptr, run, err);
+                            if (!ok_w) {
                                 fprintf(stderr, "gpu W-only: %s\n", err.c_str());
                                 return 1;
                             }
@@ -350,8 +353,11 @@ int main(int argc, char ** argv) {
                         std::vector<uint8_t> corr;
                         best_ms = 1e30;
                         for (int r = 0; r < reps; ++r) {
-                            if (!gpu_mine_plane_begin(g, 0, gw, md, K, N, t, h, dbuf.data(), pp.pl.data(), pp.nz.fr.data(), 0, 0, T, err) ||
-                                !gpu_mine_plane_end(g, 0, corr, su, nullptr, run, err)) {
+                            const bool ok_d = gpu_async(g)
+                                ? (gpu_mine_plane_begin(g, 0, gw, md2, K, N, t, h, dbuf.data(), pp.pl.data(), pp.nz.fr.data(), 0, 0, T, err) &&
+                                   gpu_mine_plane_end(g, 0, corr, su, nullptr, run, err))
+                                : gpu_mine_plane(g, gw, md2, K, N, t, h, dbuf.data(), pp.pl.data(), pp.nz.fr.data(), 0, 0, T, corr, su, nullptr, run, err);
+                            if (!ok_d) {
                                 fprintf(stderr, "gpu denoise: %s\n", err.c_str());
                                 return 1;
                             }

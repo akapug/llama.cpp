@@ -101,7 +101,7 @@ void gpu_free(gpu_ctx * ctx) { delete ctx; }
 
 std::string gpu_desc(const gpu_ctx * ctx) { return ctx ? ctx->desc : "none"; }
 
-int gpu_row_multiple(const gpu_ctx *) { return R; }
+int gpu_row_multiple(const gpu_ctx *) { return SUB; }
 
 bool gpu_async(const gpu_ctx *) { return false; }
 
@@ -138,16 +138,16 @@ bool gpu_mine_plane(gpu_ctx * ctx, gpu_weight * gw, int64_t m, int64_t k, int64_
                     std::vector<uint8_t> & c_prime, mine_stats & st, std::vector<mine_stats> * per_tile, gpu_run & run, std::string & err) {
     @autoreleasepool {
         const double t0 = now_ms();
-        if (m % R || k % R || n % R || (gw && (gw->n != n || gw->k != k))) {
+        if (m <= 0 || m % SUB || k % R || n % R || (gw && (gw->n != n || gw->k != k))) {
             err = "bad shape";
             return false;
         }
-        const int64_t mt = m / R, nt = n / R;
+        const int64_t mt = row_tiles(m), nt = n / R;
         id<MTLDevice> dev = ctx->dev;
         const MTLResourceOptions sh = MTLResourceStorageModeShared;
         id<MTLBuffer> b_a1 = [dev newBufferWithBytes:(a1 ? a1 : pl) length:(size_t) (m * k) options:sh];
-        id<MTLBuffer> b_pl = [dev newBufferWithBytes:pl length:(size_t) (m * k) options:sh];
-        id<MTLBuffer> b_fr = [dev newBufferWithBytes:fr length:(size_t) (R * n) options:sh];
+        id<MTLBuffer> b_pl = pl ? [dev newBufferWithBytes:pl length:(size_t) (m * k) options:sh] : b_a1;
+        id<MTLBuffer> b_fr = fr ? [dev newBufferWithBytes:fr length:(size_t) (R * n) options:sh] : [dev newBufferWithLength:16 options:sh];
         uint64_t mid[25];
         h.ticket_midstate(mid);
         id<MTLBuffer> b_mid = [dev newBufferWithBytes:mid length:sizeof(mid) options:sh];

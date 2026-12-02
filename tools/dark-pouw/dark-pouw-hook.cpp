@@ -50,11 +50,11 @@ namespace {
 struct weight_entry {
     tern_weight w;
     cipher_params cp{};
-    merkle_suffix wtree; // the weight strips' leaves and their tree levels 1..3, reused by every job's commitment
-    registered_ptq1_weight ptq1_reg;
-    merkle ptq1_tree;
+    weight_meta wm;
+    registered_weight w_reg;
+    merkle w_reg_tree; // full Merkle tree over weight_leaves: serves both job::commit_cached and open_weight_block
     cmlwe_hints hints;
-    std::vector<int8_t> w_i8; // decoded W (N x K, trit * q) when DPW_CACHE_W8=1
+    std::vector<int8_t> w_i8; // decoded W (N x K, trit * q) only when DPW_CACHE_W8=1
     double setup_ms = 0;
 #ifdef DPW_HAVE_GPU
     gpu_weight * gw = nullptr;
@@ -89,9 +89,8 @@ struct state {
     bool all_layers = true;
     std::set<int> layers;
     bool head = true;
-    int L = 127, d_lwe = 0, settle_every = 0, check_every = 0, target_bits = 20, pad = SUB;
+    int L = 127, d_lwe = 0, settle_every = 1, check_every = 0, target_bits = 20, pad = SUB;
     bool use_gpu = true, fixed_seed = false, combine_3pc = true, cache_w8 = false;
-    std::vector<int8_t> w8_scratch;
     // nonlinear ops through the three custodians (DPW_NONLIN=1)
     bool nonlin = false;
     // DPW_NONLIN_PROFILE=1: measurement only. The four ops are computed in cleartext here (no custodians) and their input
@@ -113,8 +112,8 @@ struct state {
 
     std::map<const void *, weight_entry> weights;
     std::map<std::tuple<int64_t, int, uint64_t>, cmlwe_key> keys;
-    int64_t rekeys = 0, hint_budget_mb = 8192;
-    size_t hints_bytes_used = 0;
+    int64_t rekeys = 0, hint_budget_mb = 16384;
+    size_t hints_bytes_used = 0, hints_nonprio_bytes = 0;
     uint64_t hints_cached = 0;
     bool verify_tiles = true;
     uint64_t calls = 0, settles = 0, settle_fail = 0, tile_verifies = 0, tile_fail = 0, checks = 0, winners = 0;
@@ -205,15 +204,15 @@ weight_entry & get_weight(const ggml_tensor * w) {
             e.w.row_scale[(size_t) r] = (float) (sum / (double) nb);
         });
     }
-    e.cp = S->combine_3pc ? choose_params_3pc_weight(e.w) : choose_params(e.w.k, S->L);
+    e.cp = S->combine_3pc ? choose_params_3pc(e.w.k, S->L) : choose_params(e.w.k, S->L);
     if (S->d_lwe > 0) {
         const std::string why = cmlwe_d_lwe_refusal(S->d_lwe, e.cp.n_planes);
         if (!why.empty()) {
             GGML_ABORT("dark-pouw: weight K=%lld L=%d needs %d planes: %s (DPW_D_LWE)", (long long) e.w.k, S->L, e.cp.n_planes, why.c_str());
         }
     }
-    e.wtree.build(weight_leaves(e.w, e.cp.n_planes), 3);
-    e.ptq1_reg = register_weight_ptq1(e.w, &e.ptq1_tree);
+    e.wm = compute_weight_meta(e.w);
+    e.w_reg = register_weight(e.w, e.cp.n_planes, &e.w_reg_tree);
 #ifdef DPW_HAVE_GPU
     if (S->g) {
         e.gw = gpu_weight_upload(S->g, e.w);
@@ -270,39 +269,45 @@ void compute(ggml_tensor * dst, const ggml_tensor * wt, const ggml_tensor * xt, 
     GGML_ASSERT(cmlwe_encrypt(key, xi.data(), T, draw("cmlwe/seed_a", call), se, draw("cmlwe/seed_m", call), ct));
     ms.enc = now_ms() - t0;
 
-    // Precompute offline custodian hints U_p = S_p W once per (weight, key generation) within budget.
+    double setup_in_call = 0;
+    // Precompute compact (int16 + sparse int32) custodian hints U_p = S_p W once per (weight, key generation) within budget.
+    // High-leverage projections (K > d_LWE or N >= 65536, i.e. ffn_down, ssm_out, output.weight) get priority in full-model runs.
     if (we.hints.key_gen != key.gen && S->hint_budget_mb > 0) {
-        const size_t need = 3ull * (size_t) N * (size_t) key.d * sizeof(int32_t);
+        const size_t approx_need = 3ull * (size_t) N * (size_t) key.d * sizeof(int16_t);
         const size_t old_b = we.hints.bytes();
-        if (S->hints_bytes_used - old_b + need <= (size_t) S->hint_budget_mb * 1024ull * 1024ull) {
+        const bool prio = (K > key.d) || (N >= 65536);
+        const size_t total_cap = (size_t) S->hint_budget_mb * 1024ull * 1024ull;
+        const size_t nonprio_cap = (S->all_layers && S->head && S->hint_budget_mb >= 14000)
+                                       ? (size_t) (S->hint_budget_mb - 13500) * 1024ull * 1024ull
+                                       : total_cap;
+        const bool fits_total = S->hints_bytes_used - old_b + approx_need <= total_cap;
+        const bool fits_tier = prio || (S->hints_nonprio_bytes - (old_b ? old_b : 0) + approx_need <= nonprio_cap);
+        if (fits_total && fits_tier) {
             const double th = now_ms();
-            cmlwe_precompute_hints(key, w, we.hints);
-            S->hints_bytes_used = S->hints_bytes_used - old_b + we.hints.bytes();
+            cmlwe_precompute_hints(key, w, we.hints, /*pack_i16=*/true);
+            const size_t new_b = we.hints.bytes();
+            S->hints_bytes_used = S->hints_bytes_used - old_b + new_b;
+            if (!prio) {
+                S->hints_nonprio_bytes = S->hints_nonprio_bytes - old_b + new_b;
+            }
             if (old_b == 0) S->hints_cached++;
             const double hms = now_ms() - th;
             we.setup_ms += hms;
             S->setup_ms += hms;
+            setup_in_call += hms;
         }
     }
     const cmlwe_hints * hp = (we.hints.key_gen == key.gen) ? &we.hints : nullptr;
 
-    // Only decode dense w_i8 if CPU mining/denoise or non-hint decryption will actually read it.
-    const bool need_w8 =
-#ifdef DPW_HAVE_GPU
-        (!S->g) || (!hp) || (!gpu_async(S->g)) || S->cache_w8;
-#else
-        true;
-#endif
+    // Zero per-call tern_weight_decode_all: GPU mines/denoises PTQ1_0 directly and CPU paths tile PTQ1_0 in L2.
     const int8_t * w_i8_ptr = nullptr;
-    if (need_w8) {
-        t0 = now_ms();
-        if (S->cache_w8 && we.w_i8.empty()) {
+    if (S->cache_w8) {
+        if (we.w_i8.empty()) {
+            t0 = now_ms();
             tern_weight_decode_all(w, we.w_i8);
-        } else if (!S->cache_w8) {
-            tern_weight_decode_all(w, S->w8_scratch);
+            ms.quant += now_ms() - t0;
         }
-        w_i8_ptr = S->cache_w8 ? we.w_i8.data() : S->w8_scratch.data();
-        ms.quant += now_ms() - t0;
+        w_i8_ptr = we.w_i8.data();
     }
 
     // 3. miner: commitment over the ciphertext planes and the weight planes, header
@@ -315,7 +320,7 @@ void compute(ggml_tensor * dst, const ggml_tensor * wt, const ggml_tensor * xt, 
         jb.a[t].assign((size_t) (M * K), 0);
         std::copy(ct.b[t].begin(), ct.b[t].end(), jb.a[t].begin());
     }
-    jb.commit_cached(we.wtree);
+    jb.commit_cached(we.w_reg_tree);
     header h;
     h.sigma = S->chain;
     h.eta = call;
@@ -416,19 +421,19 @@ void compute(ggml_tensor * dst, const ggml_tensor * wt, const ggml_tensor * xt, 
             denoise_plane(jb, t, pp, c_prime, T, yp[t], S->denoise);
             ms.denoise += now_ms() - t0;
         }
-        if (st.best < st_all.best) {
-            st_all = st;
+        const bool new_best = st.best < st_all.best;
+        st_all.merge(st);
+        if (new_best) {
             best_t = t;
             S->best_where = std::string(wt->name) + " plane " + std::to_string(t) + " call " + std::to_string(call);
         }
-        st_all.winners += st.winners;
     }
     if (fused_denoise) {
         t0 = now_ms();
 #ifdef DPW_HAVE_GPU
-        if (overlap) {
-            // The miner's whole correction on its GPU: the unhashed product of the same kernel with A' replaced by
-            // D = A' - A gives sum_l (D_l W_l + P_l F_R) = D W + (sum_l P_l) F_R, and C = C' - that.
+        if (S->g) {
+            // The miner's whole correction on its GPU (Vulkan async or Metal sync): the unhashed product of the same
+            // kernel with A' replaced by D = A' - A gives sum_l (D_l W_l + P_l F_R) = D W + (sum_l P_l) F_R, and C = C' - that.
             std::vector<uint8_t> dbuf((size_t) M * K, 0);
             for (int t = 0; t < cp.n_planes; ++t) {
                 const uint32_t pr = PRIMES[t];
@@ -437,8 +442,11 @@ void compute(ggml_tensor * dst, const ggml_tensor * wt, const ggml_tensor * xt, 
                 gpu_run run;
                 mine_stats st_unused;
                 std::vector<uint8_t> corr;
-                if (!gpu_mine_plane_begin(S->g, 0, we.gw, M, K, N, t, h, dbuf.data(), pps[(size_t) t].pl.data(), pps[(size_t) t].nz.fr.data(), 0, 0, T, err) ||
-                    !gpu_mine_plane_end(S->g, 0, corr, st_unused, nullptr, run, err)) {
+                const bool ok_den = overlap
+                    ? (gpu_mine_plane_begin(S->g, 0, we.gw, M, K, N, t, h, dbuf.data(), pps[(size_t) t].pl.data(), pps[(size_t) t].nz.fr.data(), 0, 0, T, err) &&
+                       gpu_mine_plane_end(S->g, 0, corr, st_unused, nullptr, run, err))
+                    : gpu_mine_plane(S->g, we.gw, M, K, N, t, h, dbuf.data(), pps[(size_t) t].pl.data(), pps[(size_t) t].nz.fr.data(), 0, 0, T, corr, st_unused, nullptr, run, err);
+                if (!ok_den) {
                     GGML_ABORT("dark-pouw: GPU denoise product failed on %s: %s", wt->name, err.c_str());
                 }
                 S->gpu_kernel_ms += run.gpu_ms;
@@ -473,25 +481,30 @@ void compute(ggml_tensor * dst, const ggml_tensor * wt, const ggml_tensor * xt, 
         S->chain = hc.digest_out();
     }
 
-    // 5. verify winning tile proof (PTQ1_0 binding + admissibility) and settle ciphertext BEFORE decryption
-    if (S->verify_tiles && st_all.winners > 0 && best_t >= 0) {
+    // 5. verify winning tile proof (registered root + full & off-diagonal 32x32 + Kronecker rank) and settle ciphertext BEFORE decryption
+    if (S->verify_tiles && best_t >= 0) {
         t0 = now_ms();
         const tile_proof pf = prove_tile(jb, h, best_t, st_all);
-        const ptq1_weight_opening wopen = open_weight_block_ptq1(we.ptq1_tree, w, pf);
-        const bool ok = verify_tile_ptq1(h, M, K, N, cp.n_planes, pf, target, we.ptq1_reg, wopen);
+        const weight_opening wopen = open_weight_block(we.w_reg_tree, w, pf);
+        const uint64_t vtarget = st_all.winners > 0 ? target : (st_all.best < UINT64_MAX ? st_all.best + 1 : UINT64_MAX);
+        const bool ok = verify_tile_registered(h, M, K, N, cp.n_planes, pf, vtarget, we.w_reg, wopen);
         S->tile_verifies++;
         S->tile_fail += !ok;
         const double vms = now_ms() - t0;
         S->tile_verify_ms += vms;
         ms.settle += vms;
         if (!ok) {
-            GGML_ABORT("dark-pouw: winning tile proof failed PTQ1_0 verification on %s (call %llu) before decryption",
+            GGML_ABORT("dark-pouw: winning tile proof failed registered verification on %s (call %llu) before decryption",
                        wt->name, (unsigned long long) call);
         }
     }
-    if (S->settle_every > 0 && call % (uint64_t) S->settle_every == 0) {
+    settled_ct sct;
+    const bool do_settle = S->settle_every > 0 && call % (uint64_t) S->settle_every == 0;
+    if (do_settle) {
         t0 = now_ms();
-        const bool ok = settle_ct_lift(ct.b, yp, cp.n_planes, T, w, h.root);
+        std::vector<int32_t> z_wrap;
+        lift_ciphertext_quotient(ct, cp.n_planes, w, yp, z_wrap, we.wm.col_l1_max);
+        const bool ok = settle_ciphertext_gemm(ct, cp.n_planes, w, yp, z_wrap.data(), h.root, sct, &we.wm);
         S->settles++;
         S->settle_fail += !ok;
         ms.settle += now_ms() - t0;
@@ -501,16 +514,26 @@ void compute(ggml_tensor * dst, const ggml_tensor * wt, const ggml_tensor * xt, 
         }
     }
 
-    // 6. custodians decrypt the active rows using offline mod-Q hints U_p = S_p W
+    // 6. custodians decrypt the active rows using offline mod-Q hints U_p = S_p W (after tile + ciphertext verification)
     std::vector<int64_t> z;
     cmlwe_dec_timing dt;
     if (S->combine_3pc) {
         cmlwe_shares sh;
-        if (!cmlwe_decrypt_3pc(key, ct, w, yp, draw("cmlwe/dec-mask", call), sh, z, dt, w_i8_ptr, hp)) {
-            GGML_ABORT("dark-pouw: 3-party combine of %s (call %llu) left the message window", wt->name, (unsigned long long) call);
+        const digest dmask = draw("cmlwe/dec-mask", call);
+        const bool dec_ok = do_settle
+            ? cmlwe_decrypt_3pc_settled(key, ct, w, sct, dmask, sh, z, dt, hp)
+            : cmlwe_decrypt_3pc(key, ct, w, yp, dmask, sh, z, dt, w_i8_ptr, hp);
+        if (!dec_ok) {
+            GGML_ABORT("dark-pouw: 3-party combine of %s (call %llu) failed or left the message window", wt->name, (unsigned long long) call);
         }
     } else {
-        cmlwe_decrypt(key, ct, w, yp, z, dt, w_i8_ptr, hp);
+        if (do_settle) {
+            if (!cmlwe_decrypt_settled(key, ct, w, sct, z, dt, hp)) {
+                GGML_ABORT("dark-pouw: settled decrypt of %s (call %llu) refused mismatched token", wt->name, (unsigned long long) call);
+            }
+        } else {
+            cmlwe_decrypt(key, ct, w, yp, z, dt, w_i8_ptr, hp);
+        }
     }
     ms.custodian = dt.custodian_ms;
     ms.combine = dt.combine_ms;
@@ -548,7 +571,9 @@ void compute(ggml_tensor * dst, const ggml_tensor * wt, const ggml_tensor * xt, 
         S->check_err_max = std::max(S->check_err_max, rel);
         ms.check = now_ms() - t0;
     }
-    ms.total = now_ms() - t_all - ms.check;
+    const double setup_total = (wt->data && S->calls == 1) ? 0.0 : 0.0;
+    (void) setup_total;
+    ms.total = now_ms() - t_all - ms.check - setup_in_call;
 
     const double ops = 2.0 * (double) T * K * N;
     for (bucket * b : {&S->by_t[T], &S->by_kind[kind_of(wt->name)]}) {
@@ -601,8 +626,8 @@ void write_stats() {
     first = true;
     for (const auto & kv : S->keys) {
         // core-SVP bits against one corrupt custodian at CMLWE_D_LWE_BY_PLANES (both classical and quantum >= 128)
-        static const double CLASSICAL[10] = {0, 0, 0, 0, 232.0, 179.0, 149.5, 157.0, 162.9, 167.9};
-        static const double QUANTUM[10] = {0, 0, 0, 0, 208.0, 161.4, 134.8, 141.6, 147.0, 151.6};
+        static const double CLASSICAL[10] = {0, 0, 0, 0, 243.9, 187.6, 149.5, 157.0, 162.9, 167.9};
+        static const double QUANTUM[10] = {0, 0, 0, 0, 218.0, 168.6, 134.8, 141.6, 147.0, 151.6};
         const int64_t kk = std::get<0>(kv.first);
         const int np = kv.second.cp.n_planes;
         const bool at_table = np >= 4 && kv.second.d == min_secure_d_lwe(np);
@@ -900,9 +925,9 @@ extern "C" __attribute__((visibility("default"))) const llama_mul_mat_hook_i * l
         if (S->d_lwe < 0 || S->d_lwe % 16 != 0) {
             GGML_ABORT("dark-pouw: DPW_D_LWE=%d must be 0 (per-plane-count minimum) or a positive multiple of 16", S->d_lwe);
         }
-        S->settle_every = env_int("DPW_SETTLE", 0);
+        S->settle_every = env_int("DPW_SETTLE", 1);
         S->verify_tiles = env_int("DPW_VERIFY_TILES", 1) != 0;
-        S->hint_budget_mb = env_int("DPW_HINT_MB", 8192);
+        S->hint_budget_mb = env_int("DPW_HINT_MB", 16384);
         S->check_every = env_int("DPW_CHECK", 0);
         S->target_bits = env_int("DPW_TARGET_BITS", 20);
         S->pad = env_int("DPW_PAD", SUB);

@@ -137,15 +137,16 @@ static int run(int nt_threads, int64_t m, int64_t k, int64_t n, int64_t n_out, b
     args.target = target;
     uint64_t mid[25];
     h.ticket_midstate(mid);
+    const int64_t mtl = row_tiles(m), ntl = n / R;
     std::vector<uint8_t> c_out((size_t) n_out * n, 0);
-    std::vector<emu::dpw_best> bout((size_t) (m / R) * (n / R));
+    std::vector<emu::dpw_best> bout((size_t) mtl * ntl);
     const int NT = DPW_NT;
     emu::barrier tgb;
     tgb.n = NT;
     emu::g_tg = &tgb;
     for (int q = 0; q < NT / 32; ++q) emu::g_sg[q].n = 32;
-    for (int64_t ti = 0; ti < m / R; ++ti) {
-        for (int64_t tj = 0; tj < n / R; ++tj) {
+    for (int64_t ti = 0; ti < mtl; ++ti) {
+        for (int64_t tj = 0; tj < ntl; ++tj) {
             std::vector<std::thread> th;
             for (int tid = 0; tid < NT; ++tid) {
                 th.emplace_back([&, tid] {
@@ -160,8 +161,7 @@ static int run(int nt_threads, int64_t m, int64_t k, int64_t n, int64_t n_out, b
     }
     int fails = 0;
     fails += memcmp(c_out.data(), c_ref.data(), c_out.size()) != 0;
-    const int64_t ntl = n / R;
-    for (int64_t ti = 0; ti < m / R; ++ti) for (int64_t tj = 0; tj < ntl; ++tj) {
+    for (int64_t ti = 0; ti < mtl; ++ti) for (int64_t tj = 0; tj < ntl; ++tj) {
         const auto & g = bout[ti * ntl + tj];
         const auto & c = tiles_ref[ti * ntl + tj];
         const bool ok = g.best == c.best && g.winners == c.winners && g.subtiles == c.subtiles && g.l == c.bl && g.s == (uint32_t) (c.su * 8 + c.sv);
@@ -169,12 +169,14 @@ static int run(int nt_threads, int64_t m, int64_t k, int64_t n, int64_t n_out, b
     }
     printf("  [%s] NT=%d M=%lld K=%lld N=%lld n_out=%lld %s%s: C' %s, tiles checked %lld\n", fails ? "FAIL" : "ok", NT, (long long) m, (long long) k, (long long) n,
            (long long) n_out, runsum ? "running-sum" : "product-tile", with_q ? " +q" : "", memcmp(c_out.data(), c_ref.data(), c_out.size()) ? "MISMATCH" : "match",
-           (long long) ((m / R) * ntl));
+           (long long) (mtl * ntl));
     return fails;
 }
 
 int main() {
     int fails = 0;
+    fails += run(DPW_NT, 16, 256, 256, 5, false, true);
+    fails += run(DPW_NT, 48, 256, 128, 35, false, true);
     fails += run(DPW_NT, 128, 256, 256, 100, false, false);
     fails += run(DPW_NT, 256, 384, 128, 256, true, true);
     fails += run(DPW_NT, 128, 256, 128, 128, false, true);

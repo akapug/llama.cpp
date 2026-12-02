@@ -173,30 +173,54 @@ static void round_trip_3pc(int64_t K) {
     tern_weight w;
     w.n = N; w.k = K; w.blocks = blocks.data();
     tern_weight_set_scales(w, 127);
-    const cipher_params cp = choose_params_3pc_weight(w);
+    const cipher_params cp = choose_params_3pc(K, 127);
+    const cipher_params cp_w = choose_params_3pc_weight(w);
     const cipher_params c1 = choose_params(K, 127);
     const int d = min_secure_d_lwe(cp.n_planes);
-    printf("K=%lld 3-party combine (Bernstein): %d planes, delta=2^%d, m_bias=%llu (worst-case single: %d planes, delta=2^%d), d_lwe=%d\n",
-           (long long) K, cp.n_planes, (int) std::log2((double) cp.delta), (unsigned long long) cp.m_bias, c1.n_planes, (int) std::log2((double) c1.delta), d);
-    check(cp.n_planes <= (K <= 5120 ? 6 : 7), "Bernstein + Cauchy-Schwarz sizing saves >= 1 plane (6 at K<=5120, 7 at K=17408 L=127)");
-    // Also verify L=1 pure ternary fits in 5 planes at d_lwe = 2560 (classical & quantum >= 128b) even at K=17408!
+    printf("K=%lld 3-party combine (Bernstein): %d planes (weight-norm %d), delta=2^%d, m_bias=%llu (worst-case single: %d planes, delta=2^%d), d_lwe=%d\n",
+           (long long) K, cp.n_planes, cp_w.n_planes, (int) std::log2((double) cp.delta), (unsigned long long) cp.m_bias, c1.n_planes, (int) std::log2((double) c1.delta), d);
+    check(cp.n_planes <= 6 && cp_w.n_planes <= 6 && d == 2560, "Bernstein P<2^-80 sizing selects <= 6 planes at d_lwe=2560 even at K=17408 L=127");
+    // Verify noise tail bound: per-entry P < 2^-80 (union <= 2^-64 over 2^16 entries) and L <= 12 (Dec5Plan) in 5 planes at d_lwe = 2560.
+    const double noise_tail = bernstein_tail_log2(0.75 * (double) K * 127.0 * 127.0, 3.0 * 127.0, (double) (cp.delta / 4) - 1.0);
+    check(noise_tail <= -80.0 && noise_tail + 16.0 <= -64.0, "Bernstein noise tail <= 2^-80 per entry (<= 2^-64 union)");
     const cipher_params cp_l1 = choose_params_3pc(K, 1);
-    check(cp_l1.n_planes <= 5 && min_secure_d_lwe(cp_l1.n_planes) == 2560, "L=1 ternary fits in <= 5 planes at quantum-safe d_lwe=2560");
+    const cipher_params cp_l12 = choose_params_3pc(K, 12);
+    check(cp_l1.n_planes <= 5 && cp_l12.n_planes <= 5 && min_secure_d_lwe(cp_l1.n_planes) == 2560,
+          "L=1 and L=12 (Dec5Plan) fit in <= 5 planes at quantum-safe d_lwe=2560");
     cmlwe_key key;
     digest seed{};
     seed[0] = 21;
     check(cmlwe_keygen(key, K, d, cp, seed), "cmlwe_keygen for the 3-party parameters");
-    cmlwe_hints hints;
-    cmlwe_precompute_hints(key, w, hints);
+    cmlwe_hints hints, hints_i16;
+    cmlwe_precompute_hints(key, w, hints, false);
+    cmlwe_precompute_hints(key, w, hints_i16, true);
+    // Force one synthetic outlier > 32767 in hints_i16 to exercise the exact sparse int32 overflow path too.
+    {
+        cmlwe_hints h_ov = hints;
+        const int32_t orig = h_ov.u[0][3];
+        h_ov.u[0][3] = 50000;
+        h_ov.pack_i16();
+        check(h_ov.compact && !h_ov.overflow[0].empty() && h_ov.u16[0][3] == 0, "pack_i16 routes |u| > 32767 into exact sparse overflow");
+        (void) orig;
+    }
     std::vector<int32_t> x((size_t) T * K);
     for (auto & v : x) v = (int32_t) (rng() % 255) - 127;
     digest sa{}, se[3] = {}, sm{};
     sa[1] = 8; se[0][0] = 9; se[1][0] = 10; se[2][0] = 11; sm[0] = 12;
-    cmlwe_ct ct;
-    if (!cmlwe_encrypt(key, x.data(), T, sa, se, sm, ct)) {
-        check(false, "cmlwe_encrypt");
+
+    // Test input-independent precomputation of (A, A S_p, -(A U_p)) before X arrives.
+    cmlwe_key key_prep = key;
+    cmlwe_enc_prep eprep;
+    check(cmlwe_prepare_encrypt(key_prep, T, sa, eprep), "cmlwe_prepare_encrypt offline before X arrives");
+    cmlwe_dec_prep dprep;
+    cmlwe_prepare_decrypt(eprep.a.data(), T, d, cp.q, hints_i16, dprep);
+
+    cmlwe_ct ct, ct_prep;
+    if (!cmlwe_encrypt(key, x.data(), T, sa, se, sm, ct) || !cmlwe_encrypt_prepared(eprep, x.data(), se, sm, ct_prep)) {
+        check(false, "cmlwe_encrypt / cmlwe_encrypt_prepared");
         return;
     }
+    check(ct.b == ct_prep.b && ct.b_q == ct_prep.b_q, "cmlwe_encrypt_prepared matches cmlwe_encrypt bit-for-bit");
     job jb;
     jb.m = SUB; jb.k = K; jb.n = N; jb.n_planes = cp.n_planes; jb.w = &w;
     jb.a.assign(cp.n_planes, std::vector<uint8_t>((size_t) SUB * K, 0));
@@ -206,23 +230,56 @@ static void round_trip_3pc(int64_t K) {
     h.root = jb.tree.root();
     std::vector<std::vector<uint8_t>> y(cp.n_planes);
     for (int t = 0; t < cp.n_planes; ++t) y[t] = solve_plane_cpu(jb, h, t, UINT64_MAX >> 8, transcript::product_tile, true, T).c;
-    // Public ciphertext settlement BEFORE decryption (zero cleartext x/z).
-    check(settle_ct_lift(ct.b, y, cp.n_planes, T, w, h.root), "public ciphertext settlement v2 accepts honest miner output before decrypt");
+    // Public ciphertext settlement BEFORE decryption (O(K N) verifier + Z_wrap witness, zero cleartext x/z).
+    std::vector<int32_t> z_wrap;
+    lift_ciphertext_quotient(ct, cp.n_planes, w, y, z_wrap, hints.col_l1_max);
+    settled_ct sct;
+    const weight_meta wm{K, N, hints.col_l1_max, hints.w_digest};
+    check(settle_ciphertext_gemm(ct, cp.n_planes, w, y, z_wrap.data(), h.root, sct, &wm) && sct.valid,
+          "O(K N) ciphertext lift + v2 settlement issues valid settled_ct before decrypt");
+    check(settle_ct_lift(ct.b, y, cp.n_planes, T, w, h.root), "settle_ct_lift wrapper accepts honest miner output");
     {
         auto y_bad = y;
         y_bad[0][0] = (uint8_t) ((y_bad[0][0] + 1) % PRIMES[0]);
-        check(!settle_ct_lift(ct.b, y_bad, cp.n_planes, T, w, h.root), "#tooth: public ciphertext settlement rejects +1 tampered miner output");
+        settled_ct sbad;
+        check(!settle_ciphertext_gemm(ct, cp.n_planes, w, y_bad, z_wrap.data(), h.root, sbad, &wm),
+              "#tooth: ciphertext settlement rejects +1 tampered miner output");
+        auto zw_bad = z_wrap;
+        zw_bad[0] += 1;
+        check(!settle_ciphertext_gemm(ct, cp.n_planes, w, y, zw_bad.data(), h.root, sbad, &wm),
+              "#tooth: ciphertext settlement rejects +1 tampered Z_wrap witness");
     }
     digest ms{};
     ms[5] = 0x33;
-    cmlwe_shares sh, sh_hint;
-    std::vector<int64_t> z, z_hint;
-    cmlwe_dec_timing tm, tm_hint;
-    check(cmlwe_decrypt_3pc(key, ct, w, y, ms, sh, z, tm), "3-party combine (no hints) in the message window");
-    check(cmlwe_decrypt_3pc(key, ct, w, y, ms, sh_hint, z_hint, tm_hint, nullptr, &hints), "3-party combine (mod-Q hints U_p = S_p W) in window");
-    check(z == z_hint && sh.z == sh_hint.z, "hint-based mod-Q decrypt matches plane-wise decrypt bit-for-bit");
-    printf("  custodian decrypt ms: plane-wise %.2f vs hints %.2f (%.1fx faster)\n", tm.custodian_ms, tm_hint.custodian_ms,
-           tm_hint.custodian_ms > 0 ? tm.custodian_ms / tm_hint.custodian_ms : 0.0);
+    cmlwe_shares sh, sh_hint, sh_i16, sh_prep;
+    std::vector<int64_t> z, z_hint, z_i16, z_prep;
+    cmlwe_dec_timing tm, tm_hint, tm_i16, tm_prep;
+    check(cmlwe_decrypt_3pc(key, ct, w, y, ms, sh, z, tm), "3-party combine (uncached 1-pass limb) in the message window");
+    check(cmlwe_decrypt_3pc_settled(key, ct, w, sct, ms, sh_hint, z_hint, tm_hint, &hints), "3-party settled combine (int32 U_p) in window");
+    check(cmlwe_decrypt_3pc_settled(key, ct, w, sct, ms, sh_i16, z_i16, tm_i16, &hints_i16), "3-party settled combine (compact int16+sparse U_p) in window");
+    check(cmlwe_decrypt_3pc_settled(key, ct_prep, w, sct, ms, sh_prep, z_prep, tm_prep, &hints_i16, &dprep),
+          "3-party settled combine (offline precomputed -(A U_p)) in window");
+    check(z == z_hint && z == z_i16 && z == z_prep && sh.z == sh_hint.z && sh.z == sh_i16.z && sh.z == sh_prep.z,
+          "all 4 decrypt paths (uncached, int32 U_p, compact int16 U_p, precomputed -(A U_p)) match bit-for-bit");
+    printf("  custodian decrypt ms: uncached %.2f | int32 U_p %.2f | int16 U_p %.2f | precomputed %.3f\n",
+           tm.custodian_ms, tm_hint.custodian_ms, tm_i16.custodian_ms, tm_prep.custodian_ms);
+    // #tooth: verify-before-decrypt token binding refuses unsettled, foreign-ciphertext, and foreign-weight tokens
+    {
+        settled_ct uninit;
+        cmlwe_shares shu;
+        std::vector<int64_t> zu;
+        cmlwe_dec_timing tmu;
+        check(!cmlwe_decrypt_3pc_settled(key, ct, w, uninit, ms, shu, zu, tmu, &hints_i16),
+              "#tooth: cmlwe_decrypt_3pc_settled refuses an unsettled token");
+        settled_ct bad_a = sct;
+        bad_a.a_digest[0] ^= 1;
+        check(!cmlwe_decrypt_3pc_settled(key, ct, w, bad_a, ms, shu, zu, tmu, &hints_i16),
+              "#tooth: cmlwe_decrypt_3pc_settled refuses a foreign ciphertext digest");
+        settled_ct bad_w = sct;
+        bad_w.w_digest[0] ^= 1;
+        check(!cmlwe_decrypt_3pc_settled(key, ct, w, bad_w, ms, shu, zu, tmu, &hints_i16),
+              "#tooth: cmlwe_decrypt_3pc_settled refuses a foreign weight digest");
+    }
     // #tooth: corrupted hint shifts result out of window or breaks settlement
     {
         cmlwe_hints bad_h = hints;

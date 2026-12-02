@@ -216,7 +216,6 @@ void merkle::build_split(std::vector<digest> prefix, const merkle_suffix & sfx) 
     while ((size_t) 1 << depth < total) {
         ++depth;
     }
-    // cached levels usable: suffix nodes of level l line up with the full tree's when 2^l divides the prefix length
     int cl = std::min(sfx.cached_levels, depth);
     while (cl > 0 && np % ((size_t) 1 << cl) != 0) {
         --cl;
@@ -225,12 +224,40 @@ void merkle::build_split(std::vector<digest> prefix, const merkle_suffix & sfx) 
     std::vector<digest> cur = std::move(prefix);
     for (int l = 0; l <= cl; ++l) {
         if (l > 0) {
-            cur = merkle_up(cur, l - 1); // prefix nodes pair among themselves (np is a multiple of 2^cl)
+            cur = merkle_up(cur, l - 1);
         }
         std::vector<digest> lvl;
         lvl.reserve(cur.size() + sfx.lv[(size_t) l].size());
         lvl.insert(lvl.end(), cur.begin(), cur.end());
         lvl.insert(lvl.end(), sfx.lv[(size_t) l].begin(), sfx.lv[(size_t) l].end());
+        levels.push_back(std::move(lvl));
+    }
+    for (int l = cl; l < depth; ++l) {
+        levels.push_back(merkle_up(levels.back(), l));
+    }
+}
+
+void merkle::build_split(std::vector<digest> prefix, const merkle & sfx) {
+    const size_t n_sfx = sfx.levels.empty() ? 0 : sfx.levels[0].size();
+    const size_t np = prefix.size(), total = np + n_sfx;
+    depth = 0;
+    while ((size_t) 1 << depth < total) {
+        ++depth;
+    }
+    int cl = std::min(sfx.depth, depth);
+    while (cl > 0 && np % ((size_t) 1 << cl) != 0) {
+        --cl;
+    }
+    levels.clear();
+    std::vector<digest> cur = std::move(prefix);
+    for (int l = 0; l <= cl; ++l) {
+        if (l > 0) {
+            cur = merkle_up(cur, l - 1);
+        }
+        std::vector<digest> lvl;
+        lvl.reserve(cur.size() + sfx.levels[(size_t) l].size());
+        lvl.insert(lvl.end(), cur.begin(), cur.end());
+        lvl.insert(lvl.end(), sfx.levels[(size_t) l].begin(), sfx.levels[(size_t) l].end());
         levels.push_back(std::move(lvl));
     }
     for (int l = cl; l < depth; ++l) {
@@ -528,6 +555,37 @@ const trit_lut g_trits;
 
 // element order follows dequantize_row_ptq1_0: 16 bytes x 5 trits, 8 bytes x 5 trits, 2 bytes x 4 trits
 void ptq1_0_decode_trits(const uint8_t * blk, int8_t out[R]) {
+#if defined(__ARM_NEON)
+    static const uint8_t pow3[5] = {1, 3, 9, 27, 81};
+    const uint8x16_t b0 = vld1q_u8(blk);
+    const uint8x8_t  b1 = vld1_u8(blk + 16);
+    const uint8x8_t  v3 = vdup_n_u8(3);
+    const uint8x16_t v1_16 = vdupq_n_u8(1);
+    const uint8x8_t  v1_8  = vdup_n_u8(1);
+    for (int n = 0; n < 5; ++n) {
+        const uint8x16_t q0 = vmulq_u8(b0, vdupq_n_u8(pow3[n]));
+        const uint8x16_t d0 = vcombine_u8(vshrn_n_u16(vmull_u8(vget_low_u8(q0), v3), 8),
+                                          vshrn_n_u16(vmull_u8(vget_high_u8(q0), v3), 8));
+        vst1q_s8(out + n * 16, vreinterpretq_s8_u8(vsubq_u8(d0, v1_16)));
+        const uint8x8_t q1 = vmul_u8(b1, vdup_n_u8(pow3[n]));
+        const uint8x8_t d1 = vshrn_n_u16(vmull_u8(q1, v3), 8);
+        vst1_s8(out + 80 + n * 8, vreinterpret_s8_u8(vsub_u8(d1, v1_8)));
+    }
+#elif defined(__AVX2__)
+    static const int16_t pow3[5] = {1, 3, 9, 27, 81};
+    const __m256i b0 = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i *) blk));
+    const __m128i b1 = _mm_cvtepu8_epi16(_mm_loadl_epi64((const __m128i *) (blk + 16)));
+    const __m256i m255 = _mm256_set1_epi16(255), v3_256 = _mm256_set1_epi16(3), v1_256 = _mm256_set1_epi16(1);
+    const __m128i m128 = _mm_set1_epi16(255), v3_128 = _mm_set1_epi16(3), v1_128 = _mm_set1_epi16(1);
+    for (int n = 0; n < 5; ++n) {
+        const __m256i q0 = _mm256_and_si256(_mm256_mullo_epi16(b0, _mm256_set1_epi16(pow3[n])), m255);
+        const __m256i d0 = _mm256_sub_epi16(_mm256_srli_epi16(_mm256_mullo_epi16(q0, v3_256), 8), v1_256);
+        _mm_storeu_si128((__m128i *) (out + n * 16), _mm_packs_epi16(_mm256_castsi256_si128(d0), _mm256_extracti128_si256(d0, 1)));
+        const __m128i q1 = _mm_and_si128(_mm_mullo_epi16(b1, _mm_set1_epi16(pow3[n])), m128);
+        const __m128i d1 = _mm_sub_epi16(_mm_srli_epi16(_mm_mullo_epi16(q1, v3_128), 8), v1_128);
+        _mm_storel_epi64((__m128i *) (out + 80 + n * 8), _mm_packs_epi16(d1, d1));
+    }
+#else
     for (int n = 0; n < 5; ++n) {
         for (int m = 0; m < 16; ++m) {
             out[n * 16 + m] = g_trits.t[blk[m]][n];
@@ -538,6 +596,7 @@ void ptq1_0_decode_trits(const uint8_t * blk, int8_t out[R]) {
             out[80 + n * 8 + m] = g_trits.t[blk[16 + m]][n];
         }
     }
+#endif
     for (int n = 0; n < 4; ++n) {
         out[120 + n * 2 + 0] = g_trits.t[blk[24]][n];
         out[120 + n * 2 + 1] = g_trits.t[blk[25]][n];
@@ -725,6 +784,11 @@ void job::commit_cached(const merkle_suffix & w_tree) {
     tree.build_split(act_leaves(a, m, k), w_tree);
 }
 
+void job::commit_cached(const merkle & w_tree) {
+    GGML_ASSERT(m > 0 && m % SUB == 0 && k % R == 0 && n % R == 0);
+    tree.build_split(act_leaves(a, m, k), w_tree);
+}
+
 void job::commit(const std::vector<digest> * w_leaves) {
     GGML_ASSERT(m > 0 && m % SUB == 0 && k % R == 0 && n % R == 0);
     std::vector<digest> leaves = act_leaves(a, m, k);
@@ -750,6 +814,14 @@ void center_bytes(const uint8_t * in, int8_t * out, size_t n, uint32_t p) {
         out[i] = (int8_t) (in[i] > half ? (int) in[i] - (int) p : (int) in[i]);
     }
 }
+
+#if defined(__AVX2__)
+static inline int32_t hsum256_epi32(__m256i v) {
+    const __m128i s = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
+    const __m128i s2 = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4e));
+    return _mm_cvtsi128_si32(_mm_add_epi32(s2, _mm_shuffle_epi32(s2, 0xb1)));
+}
+#endif
 
 // 4x4 output block, depth multiple of 16
 static inline void dot4x4(const int8_t * X, int64_t ldx, const int8_t * Yt, int64_t ldy, int64_t depth, int32_t out[4][4]) {
@@ -780,6 +852,35 @@ static inline void dot4x4(const int8_t * X, int64_t ldx, const int8_t * Yt, int6
         }
     }
 #elif defined(__AVX2__)
+#if defined(__AVXVNNI__)
+    if ((depth & 31) == 0) {
+        const __m256i flip = _mm256_set1_epi8((char) 0x80), ones = _mm256_set1_epi8(1);
+        __m256i acc[4][4], ysum[4];
+        for (int b = 0; b < 4; ++b) {
+            ysum[b] = _mm256_setzero_si256();
+            for (int a = 0; a < 4; ++a) acc[a][b] = _mm256_setzero_si256();
+        }
+        for (int64_t kk = 0; kk < depth; kk += 32) {
+            __m256i xs[4], ys[4];
+            for (int a = 0; a < 4; ++a) {
+                xs[a] = _mm256_xor_si256(_mm256_loadu_si256((const __m256i *) (X + a * ldx + kk)), flip);
+                ys[a] = _mm256_loadu_si256((const __m256i *) (Yt + a * ldy + kk));
+                ysum[a] = _mm256_dpbusd_avx_epi32(ysum[a], ones, ys[a]);
+            }
+            for (int a = 0; a < 4; ++a) {
+                for (int b = 0; b < 4; ++b) {
+                    acc[a][b] = _mm256_dpbusd_avx_epi32(acc[a][b], xs[a], ys[b]);
+                }
+            }
+        }
+        int32_t ycorr[4];
+        for (int b = 0; b < 4; ++b) ycorr[b] = hsum256_epi32(ysum[b]) * 128;
+        for (int a = 0; a < 4; ++a) {
+            for (int b = 0; b < 4; ++b) out[a][b] = hsum256_epi32(acc[a][b]) - ycorr[b];
+        }
+        return;
+    }
+#endif
     __m256i acc[4][4];
     for (int a = 0; a < 4; ++a) {
         for (int b = 0; b < 4; ++b) {
@@ -800,9 +901,7 @@ static inline void dot4x4(const int8_t * X, int64_t ldx, const int8_t * Yt, int6
     }
     for (int a = 0; a < 4; ++a) {
         for (int b = 0; b < 4; ++b) {
-            const __m128i s = _mm_add_epi32(_mm256_castsi256_si128(acc[a][b]), _mm256_extracti128_si256(acc[a][b], 1));
-            const __m128i s2 = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4e));
-            out[a][b] = _mm_cvtsi128_si32(_mm_add_epi32(s2, _mm_shuffle_epi32(s2, 0xb1)));
+            out[a][b] = hsum256_epi32(acc[a][b]);
         }
     }
 #else
@@ -834,6 +933,23 @@ static inline void dot1x4(const int8_t * X, const int8_t * Yt, int64_t ldy, int6
         out[b] = vaddvq_s32(acc[b]);
     }
 #elif defined(__AVX2__)
+#if defined(__AVXVNNI__)
+    if ((depth & 31) == 0) {
+        const __m256i flip = _mm256_set1_epi8((char) 0x80), ones = _mm256_set1_epi8(1);
+        __m256i acc[4] = {_mm256_setzero_si256(), _mm256_setzero_si256(), _mm256_setzero_si256(), _mm256_setzero_si256()};
+        __m256i ysum[4] = {_mm256_setzero_si256(), _mm256_setzero_si256(), _mm256_setzero_si256(), _mm256_setzero_si256()};
+        for (int64_t kk = 0; kk < depth; kk += 32) {
+            const __m256i x0 = _mm256_xor_si256(_mm256_loadu_si256((const __m256i *) (X + kk)), flip);
+            for (int b = 0; b < 4; ++b) {
+                const __m256i yb = _mm256_loadu_si256((const __m256i *) (Yt + b * ldy + kk));
+                ysum[b] = _mm256_dpbusd_avx_epi32(ysum[b], ones, yb);
+                acc[b] = _mm256_dpbusd_avx_epi32(acc[b], x0, yb);
+            }
+        }
+        for (int b = 0; b < 4; ++b) out[b] = hsum256_epi32(acc[b]) - hsum256_epi32(ysum[b]) * 128;
+        return;
+    }
+#endif
     __m256i acc[4] = {_mm256_setzero_si256(), _mm256_setzero_si256(), _mm256_setzero_si256(), _mm256_setzero_si256()};
     for (int64_t kk = 0; kk < depth; kk += 16) {
         const __m256i x0 = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *) (X + kk)));
@@ -842,9 +958,7 @@ static inline void dot1x4(const int8_t * X, const int8_t * Yt, int64_t ldy, int6
         }
     }
     for (int b = 0; b < 4; ++b) {
-        const __m128i s = _mm_add_epi32(_mm256_castsi256_si128(acc[b]), _mm256_extracti128_si256(acc[b], 1));
-        const __m128i s2 = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4e));
-        out[b] = _mm_cvtsi128_si32(_mm_add_epi32(s2, _mm_shuffle_epi32(s2, 0xb1)));
+        out[b] = hsum256_epi32(acc[b]);
     }
 #else
     for (int b = 0; b < 4; ++b) {
@@ -1024,7 +1138,7 @@ void denoise_d_rows(const job & jb, const plane_prep & pp, int t, int64_t n_out,
 
 void denoise_planes_rows(const job & jb, const std::vector<plane_prep> & pps, const std::vector<std::vector<uint8_t>> & c_primes, int64_t n_out,
                          std::vector<std::vector<uint8_t>> & c, const std::vector<std::vector<uint8_t>> * dw_modp) {
-    GGML_ASSERT(dw_modp != nullptr || jb.w_i8 != nullptr);
+    GGML_ASSERT(dw_modp != nullptr || jb.w_i8 != nullptr || jb.w != nullptr);
     const int np = (int) pps.size();
     const int64_t k = jb.k, n = jb.n, kt = k / R, rows = (int64_t) np * n_out;
     // D = A' - A of every plane, stacked: row t n_out + r is plane t, row r (centered mod p_t)
@@ -1056,7 +1170,16 @@ void denoise_planes_rows(const job & jb, const std::vector<plane_prep> & pps, co
     parallel_for(n / R, [&](int64_t j) {
         std::vector<int32_t> dw((size_t) rows * R), pf((size_t) n_out * R);
         if (!dw_modp) {
-            gemm_i8_tn(d.data(), k, jb.w_i8 + (size_t) j * R * k, k, rows, R, k, dw.data(), R); // one pass over W for all planes
+            std::vector<int8_t> wtile;
+            const int8_t * wptr = jb.w_i8 ? (jb.w_i8 + (size_t) j * R * k) : nullptr;
+            if (!wptr) {
+                wtile.resize((size_t) R * k);
+                for (int v = 0; v < R; ++v) {
+                    for (int64_t l = 0; l < kt; ++l) jb.w->decode_block(j * R + v, l, &wtile[(size_t) v * k + l * R]);
+                }
+                wptr = wtile.data();
+            }
+            gemm_i8_tn(d.data(), k, wptr, k, rows, R, k, dw.data(), R); // one pass over W for all planes
         }
         for (int t = 0; t < np; ++t) {
             const uint32_t p = PRIMES[t];
@@ -1470,16 +1593,19 @@ static size_t weight_leaf_index(int64_t k, int64_t n, int t, int bl, int bj, int
     return (size_t) t * (size_t) ((k / R) * (n / SUB)) + ((size_t) bl * (n / R) + bj) * (R / SUB) + sv;
 }
 
-int rank_mod_p(const uint8_t * m, int r, uint32_t p) {
-    std::vector<uint32_t> a((size_t) r * r);
+int rank_rect_mod_p(const uint8_t * m, int rows, int cols, uint32_t p) {
+    if (rows <= 0 || cols <= 0) {
+        return 0;
+    }
+    std::vector<uint32_t> a((size_t) rows * cols);
     for (size_t q = 0; q < a.size(); ++q) {
         a[q] = m[q] % p;
     }
     int rank = 0;
-    for (int col = 0; col < r && rank < r; ++col) {
+    for (int col = 0; col < cols && rank < rows; ++col) {
         int piv = -1;
-        for (int row = rank; row < r; ++row) {
-            if (a[(size_t) row * r + col] != 0) {
+        for (int row = rank; row < rows; ++row) {
+            if (a[(size_t) row * cols + col] != 0) {
                 piv = row;
                 break;
             }
@@ -1487,23 +1613,25 @@ int rank_mod_p(const uint8_t * m, int r, uint32_t p) {
         if (piv < 0) {
             continue;
         }
-        for (int k = 0; k < r; ++k) {
-            std::swap(a[(size_t) piv * r + k], a[(size_t) rank * r + k]);
+        if (piv != rank) {
+            for (int k = 0; k < cols; ++k) {
+                std::swap(a[(size_t) piv * cols + k], a[(size_t) rank * cols + k]);
+            }
         }
         uint32_t inv = 1;
-        for (uint32_t e = p - 2, b = a[(size_t) rank * r + col]; e; e >>= 1, b = b * b % p) {
+        for (uint32_t e = p - 2, b = a[(size_t) rank * cols + col]; e; e >>= 1, b = b * b % p) {
             if (e & 1) {
                 inv = inv * b % p;
             }
         }
-        for (int row = 0; row < r; ++row) {
-            const uint32_t v = a[(size_t) row * r + col];
+        for (int row = 0; row < rows; ++row) {
+            const uint32_t v = a[(size_t) row * cols + col];
             if (row == rank || v == 0) {
                 continue;
             }
             const uint32_t c = v * inv % p;
-            for (int k = col; k < r; ++k) {
-                a[(size_t) row * r + k] = (a[(size_t) row * r + k] + (p - c) * a[(size_t) rank * r + k]) % p;
+            for (int k = col; k < cols; ++k) {
+                a[(size_t) row * cols + k] = (a[(size_t) row * cols + k] + (p - c) * a[(size_t) rank * cols + k]) % p;
             }
         }
         ++rank;
@@ -1511,8 +1639,12 @@ int rank_mod_p(const uint8_t * m, int r, uint32_t p) {
     return rank;
 }
 
+int rank_mod_p(const uint8_t * m, int r, uint32_t p) {
+    return rank_rect_mod_p(m, r, r, p);
+}
+
 bool block_admissible(const uint8_t * block, int r, uint32_t p) {
-    if (r < 16 || r % 4 != 0) {
+    if (r < 16 || (r & (r - 1)) != 0) {
         return false;
     }
     if (rank_mod_p(block, r, p) < r - RANK_SLACK) {
@@ -1534,18 +1666,32 @@ bool block_admissible(const uint8_t * block, int r, uint32_t p) {
             }
         }
     }
-    uint8_t kmat[16 * 16];
-    for (int a = 0; a < 4; ++a) {
-        for (int b = 0; b < 4; ++b) {
-            const int row = 4 * a + b;
-            for (int c = 0; c < 4; ++c) {
-                for (int d = 0; d < 4; ++d) {
-                    kmat[row * 16 + (4 * c + d)] = block[(size_t) (a * sub + c) * r + (b * sub + d)];
-                }
+    // Multi-scale Van Loan-Pitsianis Kronecker rearrangement across all nontrivial factorizations r = d1 * d2.
+    // Any rank-1 Kronecker product A_{d1} (x) B_{d2} (including Sylvester/Walsh-Hadamard H_128, B_64 (x) H_2,
+    // B_32 (x) H_4, A_2 (x) B_64) has rearrangement rank <= 1 at its splitting.
+    uint8_t kmat[64 * 64];
+    for (int d1 = 2; d1 < r; d1 <<= 1) {
+        const int d2 = r / d1;
+        const int nr = d2 == 2 ? std::min(d1 * d1, 64) : std::min(d1 * d1, 16);
+        const int nc = d1 == 2 ? std::min(d2 * d2, 64) : std::min(d2 * d2, 32);
+        const int stride_r = (d1 * d1) / nr;
+        const int stride_c = (d2 * d2) / nc;
+        for (int s = 0; s < nr; ++s) {
+            const int ir = s * stride_r + (s * 7) % stride_r;
+            const int ba = ir / d1, bb = ir % d1;
+            for (int t = 0; t < nc; ++t) {
+                const int ic = t * stride_c + (t * 7) % stride_c;
+                const int ua = ic / d2, ub = ic % d2;
+                kmat[s * nc + t] = block[(size_t) (ba * d2 + ua) * r + (bb * d2 + ub)];
             }
         }
+        const int min_dim = std::min(nr, nc);
+        const int need_rk = min_dim <= 4 ? 3 : (min_dim * 3) / 4;
+        if (rank_rect_mod_p(kmat, nr, nc, p) < need_rk) {
+            return false;
+        }
     }
-    return rank_mod_p(kmat, 16, p) >= KRON_MIN_RANK;
+    return true;
 }
 
 digest ptq1_block_leaf_hash(int64_t bl, int64_t bj, const uint8_t * blocks, const int8_t * q) {
@@ -1710,16 +1856,168 @@ static const uint64_t M61 = (1ULL << 61) - 1;
 
 static inline uint64_t mulmod(uint64_t a, uint64_t b, uint64_t q) { return (uint64_t) ((unsigned __int128) a * b % q); }
 static inline uint64_t addmod(uint64_t a, uint64_t b, uint64_t q) { const uint64_t s = a + b; return s >= q ? s - q : s; }
+static inline uint64_t submod(uint64_t a, uint64_t b, uint64_t q) { return a >= b ? a - b : a + q - b; }
 static inline uint64_t from_i64(int64_t v, uint64_t q) { int64_t r = v % (int64_t) q; return (uint64_t) (r < 0 ? r + (int64_t) q : r); }
+static inline uint64_t from_i128(__int128 v, uint64_t q) { __int128 r = v % (__int128) q; return (uint64_t) (r < 0 ? r + (__int128) q : r); }
+
+static inline uint64_t reduce_m61_u128(unsigned __int128 x) {
+    const unsigned __int128 m = M61;
+    unsigned __int128 y = (x & m) + (x >> 61);
+    y = (y & m) + (y >> 61);
+    const uint64_t z = (uint64_t) ((y & m) + (y >> 61));
+    return z >= M61 ? z - M61 : z;
+}
+
+static size_t signed_width_bytes(uint64_t abs_max) {
+    int bits = 1;
+    uint64_t x = abs_max;
+    while (x) {
+        ++bits;
+        x >>= 1;
+    }
+    return std::min<size_t>(8, (size_t) ((bits + 7) / 8));
+}
+
+digest signed_operand_digest(const int64_t * a, int64_t rows, int64_t cols, uint64_t abs_max) {
+    const size_t total = (size_t) rows * (size_t) cols;
+    const size_t width = signed_width_bytes(abs_max);
+    constexpr size_t LEAF_ENTRIES = 1u << 16;
+    const size_t n_leaves = (total + LEAF_ENTRIES - 1) / LEAF_ENTRIES;
+    std::vector<digest> leaves(std::max<size_t>(n_leaves, 1));
+    parallel_for((int64_t) n_leaves, [&](int64_t li) {
+        const size_t beg = (size_t) li * LEAF_ENTRIES;
+        const size_t end = std::min(total, beg + LEAF_ENTRIES);
+        ts h(ds::FREIVALDS);
+        const char * ltag = "dark-pouw/operand-leaf/v1";
+        const uint8_t kind_tag = 'A';
+        h.absorb(ltag, strlen(ltag)).absorb(&kind_tag, 1).absorb_u64((uint64_t) li);
+        uint8_t buf[512 * 8 + 8];
+        for (size_t pos = beg; pos < end; pos += 512) {
+            const size_t cnt = std::min<size_t>(512, end - pos);
+            for (size_t i = 0; i < cnt; ++i) {
+                const uint64_t w64 = (uint64_t) a[pos + i];
+                memcpy(buf + i * width, &w64, 8);
+            }
+            h.absorb(buf, cnt * width);
+        }
+        leaves[(size_t) li] = h.digest_out();
+    });
+    ts hr(ds::FREIVALDS);
+    const char * rtag = "dark-pouw/operand/v1";
+    const uint8_t hdr[2] = {'A', (uint8_t) width};
+    hr.absorb(rtag, strlen(rtag)).absorb(hdr, 2).absorb_u64((uint64_t) rows).absorb_u64((uint64_t) cols);
+    for (size_t i = 0; i < n_leaves; ++i) {
+        hr.absorb(leaves[i].data(), 32);
+    }
+    return hr.digest_out();
+}
+
+weight_meta compute_weight_meta(const tern_weight & w) {
+    const int64_t k = w.k, n = w.n, kt = k / R;
+    std::vector<uint64_t> row_l1((size_t) n, 0);
+    std::vector<digest> row_dig((size_t) n);
+    parallel_for(n, [&](int64_t row) {
+        ts h(ds::FREIVALDS);
+        const char * ltag = "dark-pouw/weight-row/v2";
+        h.absorb(ltag, strlen(ltag)).absorb_u64((uint64_t) row);
+        int8_t vals[R];
+        uint64_t l1 = 0;
+        for (int64_t l = 0; l < kt; ++l) {
+            w.decode_block(row, l, vals);
+            for (int e = 0; e < R; ++e) {
+                l1 += (uint64_t) std::abs((int) vals[e]);
+            }
+            h.absorb(vals, R);
+        }
+        row_l1[(size_t) row] = l1;
+        row_dig[(size_t) row] = h.digest_out();
+    });
+    uint64_t l1_max = 1;
+    ts hr(ds::FREIVALDS);
+    const char * rtag = "dark-pouw/weight/v2";
+    hr.absorb(rtag, strlen(rtag)).absorb_u64((uint64_t) k).absorb_u64((uint64_t) n);
+    for (int64_t r = 0; r < n; ++r) {
+        l1_max = std::max(l1_max, row_l1[(size_t) r]);
+        hr.absorb(row_dig[(size_t) r].data(), 32);
+    }
+    return {k, n, l1_max, hr.digest_out()};
+}
+
+// Single-pass W * v over both P61 and M61 (3 probes each), accumulating 64 weight rows in u128 before reducing.
+static void weight_probe_products(const tern_weight & w, const uint64_t * vp, const uint64_t * vm,
+                                  std::vector<uint64_t> & wv_p, std::vector<uint64_t> & wv_m) {
+    constexpr int NPROBE = 3;
+    const int64_t k = w.k, n = w.n, kt = k / R;
+    const int64_t band = 256;
+    const int64_t nb = (n + band - 1) / band;
+    std::vector<std::vector<uint64_t>> part_p((size_t) nb, std::vector<uint64_t>((size_t) k * NPROBE, 0));
+    std::vector<std::vector<uint64_t>> part_m((size_t) nb, std::vector<uint64_t>((size_t) k * NPROBE, 0));
+    parallel_for(nb, [&](int64_t b) {
+        const int64_t r0 = b * band, r1 = std::min(n, r0 + band);
+        auto & pp = part_p[(size_t) b];
+        auto & pm = part_m[(size_t) b];
+        int8_t vals[R];
+        for (int64_t l = 0; l < kt; ++l) {
+            for (int64_t rc = r0; rc < r1; rc += 64) {
+                const int64_t re = std::min(r1, rc + 64);
+                unsigned __int128 pos_p[R][NPROBE] = {}, neg_p[R][NPROBE] = {};
+                unsigned __int128 pos_m[R][NPROBE] = {}, neg_m[R][NPROBE] = {};
+                for (int64_t row = rc; row < re; ++row) {
+                    w.decode_block(row, l, vals);
+                    const uint64_t * vpr = &vp[(size_t) row * NPROBE];
+                    const uint64_t * vmr = &vm[(size_t) row * NPROBE];
+                    for (int e = 0; e < R; ++e) {
+                        const int sv = vals[e];
+                        if (sv > 0) {
+                            const unsigned __int128 av = (uint32_t) sv;
+                            for (int s = 0; s < NPROBE; ++s) {
+                                pos_p[e][s] += av * vpr[s];
+                                pos_m[e][s] += av * vmr[s];
+                            }
+                        } else if (sv < 0) {
+                            const unsigned __int128 av = (uint32_t) (-sv);
+                            for (int s = 0; s < NPROBE; ++s) {
+                                neg_p[e][s] += av * vpr[s];
+                                neg_m[e][s] += av * vmr[s];
+                            }
+                        }
+                    }
+                }
+                for (int e = 0; e < R; ++e) {
+                    uint64_t * dp = &pp[(size_t) (l * R + e) * NPROBE];
+                    uint64_t * dm = &pm[(size_t) (l * R + e) * NPROBE];
+                    for (int s = 0; s < NPROBE; ++s) {
+                        const uint64_t rp = submod((uint64_t) (pos_p[e][s] % P61), (uint64_t) (neg_p[e][s] % P61), P61);
+                        const uint64_t rm = submod(reduce_m61_u128(pos_m[e][s]), reduce_m61_u128(neg_m[e][s]), M61);
+                        dp[s] = addmod(dp[s], rp, P61);
+                        dm[s] = addmod(dm[s], rm, M61);
+                    }
+                }
+            }
+        }
+    });
+    wv_p.assign((size_t) k * NPROBE, 0);
+    wv_m.assign((size_t) k * NPROBE, 0);
+    for (int64_t b = 0; b < nb; ++b) {
+        for (size_t i = 0; i < wv_p.size(); ++i) {
+            wv_p[i] = addmod(wv_p[i], part_p[(size_t) b][i], P61);
+            wv_m[i] = addmod(wv_m[i], part_m[(size_t) b][i], M61);
+        }
+    }
+}
 
 bool settle_integer_gemm(const int64_t * a, int64_t m, int64_t k, const tern_weight & w, const int64_t * x, int64_t a_abs_max, const digest & ctx) {
     const int64_t n = w.n;
     GGML_ASSERT(w.k == k);
+    if (m <= 0 || a_abs_max < 0 || (uint64_t) a_abs_max >= P61) {
+        return false;
+    }
     int64_t wmax = 1;
     for (int8_t q : w.q) {
+        if (q == INT8_MIN) return false;
         wmax = std::max<int64_t>(wmax, std::abs((int) q));
     }
-    const unsigned __int128 bound = (unsigned __int128) k * a_abs_max * wmax;
+    const unsigned __int128 bound = (unsigned __int128) k * (uint64_t) std::max<int64_t>(a_abs_max, 1) * (uint64_t) wmax;
     if (2 * bound >= (unsigned __int128) P61 * M61) {
         return false;
     }
@@ -1733,9 +2031,11 @@ bool settle_integer_gemm(const int64_t * a, int64_t m, int64_t k, const tern_wei
             return false;
         }
     }
+    const digest a_dig = signed_operand_digest(a, m, k, (uint64_t) a_abs_max);
+    const weight_meta wm = compute_weight_meta(w);
     ts h(ds::FREIVALDS);
-    const char * tag = "dark-pouw/integer-gemm-settlement/v1";
-    h.absorb(tag, strlen(tag)).absorb(ctx.data(), 32);
+    const char * tag = "dark-pouw/integer-gemm-settlement/v2";
+    h.absorb(tag, strlen(tag)).absorb(ctx.data(), 32).absorb(a_dig.data(), 32).absorb(wm.w_digest.data(), 32);
     h.absorb_u64((uint64_t) m).absorb_u64((uint64_t) k).absorb_u64((uint64_t) n).absorb_u64((uint64_t) a_abs_max);
     h.absorb(&bound, 16).absorb_u64(P61).absorb_u64(M61);
     for (int64_t q = 0; q < m * n; ++q) {
@@ -1743,256 +2043,318 @@ bool settle_integer_gemm(const int64_t * a, int64_t m, int64_t k, const tern_wei
         h.absorb(&v, 16);
     }
     field_stream rd = h.reader();
-    const int NPROBE = 3;
-    const uint64_t qs[2] = {P61, M61};
-    std::vector<uint64_t> v[2];
-    for (int qi = 0; qi < 2; ++qi) {
-        v[qi].resize((size_t) n * NPROBE);
-        for (auto & e : v[qi]) {
-            e = rd.next_below(qs[qi]);
+    constexpr int NPROBE = 3;
+    std::vector<uint64_t> vp((size_t) n * NPROBE), vm((size_t) n * NPROBE);
+    for (auto & e : vp) e = rd.next_below(P61);
+    for (auto & e : vm) e = rd.next_below(M61);
+
+    std::vector<uint64_t> wv_p, wv_m;
+    weight_probe_products(w, vp.data(), vm.data(), wv_p, wv_m);
+    std::atomic<bool> ok{true};
+    parallel_for(m, [&](int64_t row) {
+        uint64_t lp[NPROBE] = {}, rp[NPROBE] = {}, lm[NPROBE] = {}, rm[NPROBE] = {};
+        for (int64_t c = 0; c < k; ++c) {
+            const uint64_t ap = from_i64(a[row * k + c], P61);
+            const uint64_t am = from_i64(a[row * k + c], M61);
+            for (int s = 0; s < NPROBE; ++s) {
+                lp[s] = addmod(lp[s], mulmod(ap, wv_p[(size_t) c * NPROBE + s], P61), P61);
+                lm[s] = addmod(lm[s], reduce_m61_u128((unsigned __int128) am * wv_m[(size_t) c * NPROBE + s]), M61);
+            }
+        }
+        for (int64_t c = 0; c < n; ++c) {
+            const uint64_t xp = from_i64(x[row * n + c], P61);
+            const uint64_t xm = from_i64(x[row * n + c], M61);
+            for (int s = 0; s < NPROBE; ++s) {
+                rp[s] = addmod(rp[s], mulmod(xp, vp[(size_t) c * NPROBE + s], P61), P61);
+                rm[s] = addmod(rm[s], reduce_m61_u128((unsigned __int128) xm * vm[(size_t) c * NPROBE + s]), M61);
+            }
+        }
+        for (int s = 0; s < NPROBE; ++s) {
+            if (lp[s] != rp[s] || lm[s] != rm[s]) ok = false;
+        }
+    });
+    return ok.load();
+}
+
+namespace {
+struct crt_table {
+    int np = 0;
+    uint64_t q = 1, h = 0;
+    uint64_t inv[9] = {};
+    explicit crt_table(int n_planes) : np(n_planes) {
+        for (int pl = 0; pl < np; ++pl) {
+            const uint32_t pr = PRIMES[pl];
+            const uint64_t pm = q % pr;
+            uint64_t iv = 1;
+            for (uint32_t e = pr - 2, b = (uint32_t) pm; e; e >>= 1, b = (uint32_t) ((uint64_t) b * b % pr)) {
+                if (e & 1) iv = iv * b % pr;
+            }
+            inv[pl] = iv;
+            q *= pr;
+        }
+        h = (q - 1) / 2;
+    }
+    uint64_t reconstruct_u64(const std::vector<std::vector<uint8_t>> & pl, size_t idx) const {
+        uint64_t xv = pl[0][idx], P = PRIMES[0];
+        for (int j = 1; j < np; ++j) {
+            const uint32_t pr = PRIMES[j];
+            const uint64_t diff = (pl[(size_t) j][idx] + pr - xv % pr) % pr;
+            xv += (diff * inv[j] % pr) * P;
+            P *= pr;
+        }
+        return xv;
+    }
+    int64_t reconstruct_centered(const std::vector<std::vector<uint8_t>> & pl, size_t idx) const {
+        const uint64_t xv = reconstruct_u64(pl, idx);
+        return xv > h ? (int64_t) xv - (int64_t) q : (int64_t) xv;
+    }
+};
+
+// Decompose signed integer v into centered 7-bit int8 limbs in [-64, 64]: v = sum_m limbs[m] * 2^(7 m).
+static int split_centered_7b(int64_t v, int n_limbs, int8_t * out) {
+    for (int m = 0; m < n_limbs; ++m) {
+        int64_t rem = v & 127;
+        if (rem > 64) rem -= 128;
+        out[m] = (int8_t) rem;
+        v = (v - rem) / 128;
+    }
+    return (int) v;
+}
+
+static int limbs_7b_needed(uint64_t max_abs) {
+    int m = 1;
+    uint64_t cap = 64;
+    while (cap < max_abs) {
+        ++m;
+        cap = (cap << 7) + 64;
+    }
+    return m;
+}
+} // namespace
+
+void lift_ciphertext_quotient(const cmlwe_ct & ct, int n_planes, const tern_weight & w,
+                              const std::vector<std::vector<uint8_t>> & y_planes, std::vector<int32_t> & z_wrap,
+                              uint64_t col_l1_max) {
+    const int64_t t_tok = ct.t_tok, k = w.k, n = w.n, kt = k / R;
+    GGML_ASSERT(t_tok > 0 && k % 16 == 0 && (int) y_planes.size() >= n_planes);
+    const crt_table crt(n_planes);
+    const uint64_t Q = crt.q, H = crt.h;
+    if (col_l1_max == 0) {
+        int wmax = 1;
+        for (int8_t qv : w.q) wmax = std::max(wmax, std::abs((int) qv));
+        col_l1_max = (uint64_t) k * (uint64_t) wmax;
+    }
+    // Largest shift S such that |B_lo * W_c| <= 2^(S-1) * col_l1_max < H / 2 < Q / 4, so rounding recovers Z_wrap.
+    int S = 0;
+    while (S < 40 && (((unsigned __int128) 1 << (S + 1)) * std::max<uint64_t>(col_l1_max, 1)) < H) {
+        ++S;
+    }
+    const uint64_t max_bhi = S > 0 ? (H + (1ULL << (S - 1))) >> S : H;
+    const int n_limbs = limbs_7b_needed(max_bhi);
+    const int64_t rows = (int64_t) n_limbs * t_tok;
+    std::vector<int8_t> blimbs((size_t) rows * k, 0);
+    const bool have_bq = ct.b_q.size() == (size_t) t_tok * k;
+    parallel_for(t_tok, [&](int64_t t) {
+        int8_t dl[12];
+        for (int64_t q = 0; q < k; ++q) {
+            const size_t idx = (size_t) t * k + q;
+            const int64_t bc = have_bq ? (ct.b_q[idx] > H ? (int64_t) ct.b_q[idx] - (int64_t) Q : (int64_t) ct.b_q[idx])
+                                       : crt.reconstruct_centered(ct.b, idx);
+            const int64_t half = S > 0 ? (1LL << (S - 1)) : 0;
+            const int64_t bhi = S > 0 ? (bc >= 0 ? (bc + half) >> S : -((-bc + half) >> S)) : bc;
+            split_centered_7b(bhi, n_limbs, dl);
+            for (int m = 0; m < n_limbs; ++m) {
+                blimbs[(size_t) (m * t_tok + t) * k + q] = dl[m];
+            }
+        }
+    });
+
+    z_wrap.assign((size_t) t_tok * n, 0);
+    const int64_t ntiles = (n + R - 1) / R;
+    parallel_for(ntiles, [&](int64_t j) {
+        const int64_t cols_here = std::min<int64_t>(R, n - j * R);
+        const int64_t cols4 = (cols_here + 3) / 4 * 4;
+        std::vector<int8_t> wtile((size_t) cols4 * k, 0);
+        for (int64_t v = 0; v < cols_here; ++v) {
+            for (int64_t l = 0; l < kt; ++l) {
+                w.decode_block(j * R + v, l, &wtile[(size_t) v * k + l * R]);
+            }
+        }
+        std::vector<int32_t> acc((size_t) rows * cols4, 0);
+        gemm_i8_tn(blimbs.data(), k, wtile.data(), k, rows, cols4, k, acc.data(), cols4);
+        const __int128 q128 = (__int128) Q;
+        const __int128 hq = (__int128) (Q / 2);
+        for (int64_t t = 0; t < t_tok; ++t) {
+            for (int64_t v = 0; v < cols_here; ++v) {
+                __int128 yhi = 0;
+                for (int m = n_limbs - 1; m >= 0; --m) {
+                    yhi = (yhi << 7) + acc[(size_t) (m * t_tok + t) * cols4 + v];
+                }
+                const __int128 approx = yhi << S;
+                const size_t o = (size_t) t * n + j * R + v;
+                const int64_t yc = crt.reconstruct_centered(y_planes, o);
+                const __int128 diff = approx - (__int128) yc;
+                const __int128 zw = diff >= 0 ? (diff + hq) / q128 : -((-diff + hq) / q128);
+                z_wrap[o] = (int32_t) zw;
+            }
+        }
+    });
+}
+
+bool settle_ciphertext_gemm(const cmlwe_ct & ct, int n_planes, const tern_weight & w,
+                            const std::vector<std::vector<uint8_t>> & y_planes, const int32_t * z_wrap,
+                            const digest & root, settled_ct & out, const weight_meta * wm_in) {
+    out = settled_ct{};
+    if (n_planes < 1 || n_planes > 8 || ct.t_tok <= 0 || !z_wrap) {
+        return false;
+    }
+    const int64_t t_tok = ct.t_tok, k = w.k, n = w.n;
+    if ((int) ct.b.size() < n_planes || (int) y_planes.size() < n_planes) {
+        return false;
+    }
+    for (int pl = 0; pl < n_planes; ++pl) {
+        const uint32_t pr = PRIMES[pl];
+        if (ct.b[(size_t) pl].size() < (size_t) t_tok * k || y_planes[(size_t) pl].size() < (size_t) t_tok * n) {
+            return false;
+        }
+        for (size_t i = 0; i < (size_t) t_tok * k; ++i) {
+            if (ct.b[(size_t) pl][i] >= pr) return false;
+        }
+        for (size_t i = 0; i < (size_t) t_tok * n; ++i) {
+            if (y_planes[(size_t) pl][i] >= pr) return false;
         }
     }
-    for (int qi = 0; qi < 2; ++qi) {
-        const uint64_t q = qs[qi];
-        // W v (K x NPROBE): partial sums per weight-row band, reduced after
-        const int64_t band = 256;
-        const int64_t nb = (n + band - 1) / band;
-        std::vector<std::vector<uint64_t>> part((size_t) nb, std::vector<uint64_t>((size_t) k * NPROBE, 0));
-        parallel_for(nb, [&](int64_t b) {
-            int8_t vals[R];
-            auto & pw = part[b];
-            for (int64_t row = b * band; row < std::min(n, (b + 1) * band); ++row) {
-                const uint64_t * vr = &v[qi][(size_t) row * NPROBE];
-                for (int64_t l = 0; l < k / R; ++l) {
-                    w.decode_block(row, l, vals);
-                    for (int e = 0; e < R; ++e) {
-                        if (vals[e] == 0) {
-                            continue;
-                        }
-                        const uint64_t wv = from_i64(vals[e], q);
-                        uint64_t * dst = &pw[(size_t) (l * R + e) * NPROBE];
-                        for (int s = 0; s < NPROBE; ++s) {
-                            dst[s] = addmod(dst[s], mulmod(wv, vr[s], q), q);
-                        }
-                    }
-                }
+    for (int8_t qv : w.q) {
+        if (qv == INT8_MIN) return false;
+    }
+    const crt_table crt(n_planes);
+    const uint64_t Q = crt.q, H = crt.h;
+    const bool have_bq = ct.b_q.size() == (size_t) t_tok * k;
+
+    std::vector<int64_t> bc((size_t) t_tok * k);
+    std::vector<int64_t> yc((size_t) t_tok * n);
+    std::atomic<bool> planes_ok{true};
+    parallel_for(t_tok, [&](int64_t t) {
+        for (int64_t q = 0; q < k; ++q) {
+            const size_t idx = (size_t) t * k + q;
+            const int64_t v = crt.reconstruct_centered(ct.b, idx);
+            if (have_bq) {
+                const int64_t vq = ct.b_q[idx] > H ? (int64_t) ct.b_q[idx] - (int64_t) Q : (int64_t) ct.b_q[idx];
+                if (v != vq) planes_ok = false;
             }
-        });
-        std::vector<uint64_t> wv((size_t) k * NPROBE, 0);
-        for (const auto & pw : part) {
-            for (size_t e = 0; e < wv.size(); ++e) {
-                wv[e] = addmod(wv[e], pw[e], q);
-            }
+            bc[idx] = v;
         }
-        std::atomic<bool> ok{true};
-        parallel_for(m, [&](int64_t row) {
-            uint64_t lhs[NPROBE] = {}, rhs[NPROBE] = {};
-            for (int64_t c = 0; c < k; ++c) {
-                const uint64_t av = from_i64(a[row * k + c], q);
-                for (int s = 0; s < NPROBE; ++s) {
-                    lhs[s] = addmod(lhs[s], mulmod(av, wv[(size_t) c * NPROBE + s], q), q);
-                }
-            }
-            for (int64_t c = 0; c < n; ++c) {
-                const uint64_t xv = from_i64(x[row * n + c], q);
-                for (int s = 0; s < NPROBE; ++s) {
-                    rhs[s] = addmod(rhs[s], mulmod(xv, v[qi][(size_t) c * NPROBE + s], q), q);
-                }
-            }
-            for (int s = 0; s < NPROBE; ++s) {
-                if (lhs[s] != rhs[s]) {
-                    ok = false;
-                }
-            }
-        });
-        if (!ok) {
+        for (int64_t c = 0; c < n; ++c) {
+            const size_t idx = (size_t) t * n + c;
+            yc[idx] = crt.reconstruct_centered(y_planes, idx);
+        }
+    });
+    if (!planes_ok.load()) {
+        return false;
+    }
+
+    const weight_meta wm_local = (wm_in && wm_in->k == k && wm_in->n == n) ? *wm_in : compute_weight_meta(w);
+    const uint64_t z_max = (uint64_t) (((unsigned __int128) H * (wm_local.col_l1_max + 1)) / Q + 1);
+    const unsigned __int128 total_bound = (unsigned __int128) H * wm_local.col_l1_max + H + (unsigned __int128) Q * z_max;
+    if (2 * total_bound >= (unsigned __int128) P61 * M61) {
+        return false;
+    }
+    for (size_t i = 0; i < (size_t) t_tok * n; ++i) {
+        if ((uint64_t) std::llabs((long long) z_wrap[i]) > z_max) {
             return false;
         }
     }
-    return true;
-}
 
-static digest operand_digest_i64(const int64_t * a, int64_t rows, int64_t cols, uint64_t h_bound) {
+    const digest a_dig = signed_operand_digest(bc.data(), t_tok, k, H);
     ts h(ds::FREIVALDS);
-    const char * tag = "dark-pouw/signed-operand/v1";
-    h.absorb(tag, strlen(tag)).absorb_u64((uint64_t) rows).absorb_u64((uint64_t) cols).absorb_u64(h_bound);
-    h.absorb(a, (size_t) rows * (size_t) cols * sizeof(int64_t));
-    return h.digest_out();
-}
-
-static digest weight_digest_ptq1(const tern_weight & w) {
-    ts h(ds::FREIVALDS);
-    const char * tag = "dark-pouw/ptq1-weight-digest/v1";
-    const int64_t nb = w.k / R;
-    h.absorb(tag, strlen(tag)).absorb_u64((uint64_t) w.k).absorb_u64((uint64_t) w.n);
-    h.absorb(w.blocks, (size_t) w.n * (size_t) nb * PTQ1_BLOCK_BYTES);
-    if (!w.q.empty()) {
-        h.absorb(w.q.data(), w.q.size());
+    const char * tag = "dark-pouw/ct-lift-settlement/v2";
+    h.absorb(tag, strlen(tag)).absorb(root.data(), 32).absorb(a_dig.data(), 32).absorb(wm_local.w_digest.data(), 32);
+    h.absorb_u64((uint64_t) t_tok).absorb_u64((uint64_t) k).absorb_u64((uint64_t) n);
+    h.absorb_u64(Q).absorb_u64(H).absorb_u64(z_max).absorb_u64(P61).absorb_u64(M61);
+    uint8_t pair_buf[512 * 12];
+    const size_t total_out = (size_t) t_tok * (size_t) n;
+    for (size_t pos = 0; pos < total_out; pos += 512) {
+        const size_t cnt = std::min<size_t>(512, total_out - pos);
+        for (size_t i = 0; i < cnt; ++i) {
+            memcpy(pair_buf + i * 12, &yc[pos + i], 8);
+            memcpy(pair_buf + i * 12 + 8, &z_wrap[pos + i], 4);
+        }
+        h.absorb(pair_buf, cnt * 12);
     }
-    return h.digest_out();
+    field_stream rd = h.reader();
+    constexpr int NPROBE = 3;
+    std::vector<uint64_t> vp((size_t) n * NPROBE), vm((size_t) n * NPROBE);
+    for (auto & e : vp) e = rd.next_below(P61);
+    for (auto & e : vm) e = rd.next_below(M61);
+
+    std::vector<uint64_t> wv_p, wv_m;
+    weight_probe_products(w, vp.data(), vm.data(), wv_p, wv_m);
+    std::atomic<bool> ok{true};
+    parallel_for(t_tok, [&](int64_t row) {
+        uint64_t lp[NPROBE] = {}, rp[NPROBE] = {}, lm[NPROBE] = {}, rm[NPROBE] = {};
+        for (int64_t c = 0; c < k; ++c) {
+            const uint64_t ap = from_i64(bc[(size_t) row * k + c], P61);
+            const uint64_t am = from_i64(bc[(size_t) row * k + c], M61);
+            for (int s = 0; s < NPROBE; ++s) {
+                lp[s] = addmod(lp[s], mulmod(ap, wv_p[(size_t) c * NPROBE + s], P61), P61);
+                lm[s] = addmod(lm[s], reduce_m61_u128((unsigned __int128) am * wv_m[(size_t) c * NPROBE + s]), M61);
+            }
+        }
+        for (int64_t c = 0; c < n; ++c) {
+            const size_t idx = (size_t) row * n + c;
+            const __int128 x_full = (__int128) yc[idx] + (__int128) Q * (__int128) z_wrap[idx];
+            const uint64_t xp = from_i128(x_full, P61);
+            const uint64_t xm = from_i128(x_full, M61);
+            for (int s = 0; s < NPROBE; ++s) {
+                rp[s] = addmod(rp[s], mulmod(xp, vp[(size_t) c * NPROBE + s], P61), P61);
+                rm[s] = addmod(rm[s], reduce_m61_u128((unsigned __int128) xm * vm[(size_t) c * NPROBE + s]), M61);
+            }
+        }
+        for (int s = 0; s < NPROBE; ++s) {
+            if (lp[s] != rp[s] || lm[s] != rm[s]) ok = false;
+        }
+    });
+    if (!ok.load()) {
+        return false;
+    }
+    out.valid = true;
+    out.t_tok = t_tok;
+    out.k = k;
+    out.n = n;
+    out.q = Q;
+    out.context = root;
+    out.a_digest = a_dig;
+    out.w_digest = wm_local.w_digest;
+    out.y_c = std::move(yc);
+    return true;
 }
 
 bool settle_ct_lift(const std::vector<std::vector<uint8_t>> & ct_b, const std::vector<std::vector<uint8_t>> & y_planes,
                     int n_planes, int64_t t_tok, const tern_weight & w, const digest & root) {
-    if (n_planes < 1 || n_planes > 9 || (int) ct_b.size() < n_planes || (int) y_planes.size() < n_planes) {
+    if (n_planes < 1 || n_planes > 8 || t_tok <= 0 || (int) ct_b.size() < n_planes || (int) y_planes.size() < n_planes) {
         return false;
     }
-    const int64_t k = w.k, n = w.n;
-    const int64_t kt = k / R;
-    uint64_t Q = 1;
-    uint64_t inv[9] = {};
     for (int pl = 0; pl < n_planes; ++pl) {
         const uint32_t pr = PRIMES[pl];
-        const uint64_t pm = Q % pr;
-        uint64_t iv = 1;
-        for (uint32_t e = pr - 2, b = (uint32_t) pm; e; e >>= 1, b = (uint32_t) ((uint64_t) b * b % pr)) {
-            if (e & 1) iv = iv * b % pr;
-        }
-        inv[pl] = iv;
-        Q *= pr;
-    }
-    const uint64_t H = (Q - 1) / 2;
-    auto crt_centered = [&](const std::vector<std::vector<uint8_t>> & pl, size_t idx) -> int64_t {
-        uint64_t xv = pl[0][idx], P = PRIMES[0];
-        for (int j = 1; j < n_planes; ++j) {
-            const uint32_t pr = PRIMES[j];
-            const uint64_t diff = (pl[j][idx] + pr - xv % pr) % pr;
-            xv += (diff * inv[j] % pr) * P;
-            P *= pr;
-        }
-        return xv > H ? (int64_t) xv - (int64_t) Q : (int64_t) xv;
-    };
-
-    // Public centered ciphertext B_c (T x K) and miner output Y_c (T x N).
-    std::vector<int64_t> bc((size_t) t_tok * k);
-    std::vector<int64_t> yc((size_t) t_tok * n);
-    parallel_for(t_tok, [&](int64_t t) {
-        for (int64_t q = 0; q < k; ++q) bc[(size_t) t * k + q] = crt_centered(ct_b, (size_t) t * k + q);
-        for (int64_t c = 0; c < n; ++c) yc[(size_t) t * n + c] = crt_centered(y_planes, (size_t) t * n + c);
-    });
-
-    // Exact integer quotient lift Z = (B_c W - Y_c) / Q and max column L1 norm of W.
-    std::vector<int64_t> z_lift((size_t) t_tok * n, 0);
-    std::vector<int64_t> col_l1((size_t) n, 0);
-    std::atomic<bool> div_ok{true};
-    parallel_for(n, [&](int64_t col) {
-        int8_t tr[R];
-        int64_t l1 = 0;
-        for (int64_t l = 0; l < kt; ++l) {
-            ptq1_0_decode_trits(w.blocks + (size_t) (col * kt + l) * PTQ1_BLOCK_BYTES, tr);
-            const int sc = w.qs(col, l);
-            const int asc = std::abs(sc);
-            for (int e = 0; e < R; ++e) {
-                if (tr[e] != 0) l1 += asc;
-            }
-        }
-        col_l1[(size_t) col] = l1;
-        for (int64_t t = 0; t < t_tok; ++t) {
-            __int128 acc = 0;
-            const int64_t * brow = &bc[(size_t) t * k];
-            for (int64_t l = 0; l < kt; ++l) {
-                ptq1_0_decode_trits(w.blocks + (size_t) (col * kt + l) * PTQ1_BLOCK_BYTES, tr);
-                const int sc = w.qs(col, l);
-                if (sc == 0) continue;
-                __int128 sb = 0;
-                for (int e = 0; e < R; ++e) {
-                    if (tr[e] == 1) sb += brow[l * R + e];
-                    else if (tr[e] == -1) sb -= brow[l * R + e];
-                }
-                acc += sb * sc;
-            }
-            const __int128 diff = acc - yc[(size_t) t * n + col];
-            if (diff % (__int128) Q != 0) {
-                div_ok = false;
-            }
-            z_lift[(size_t) t * n + col] = (int64_t) (diff / (__int128) Q);
-        }
-    });
-    if (!div_ok) {
-        return false;
-    }
-    int64_t l1_max = 1;
-    for (int64_t v : col_l1) l1_max = std::max(l1_max, v);
-    const int64_t z_max = (l1_max + 1) / 2 + 1;
-    const unsigned __int128 bound = (unsigned __int128) H * (unsigned __int128) l1_max;
-    if (2 * bound >= (unsigned __int128) P61 * M61) {
-        return false;
-    }
-    for (size_t q = 0; q < bc.size(); ++q) {
-        if ((uint64_t) std::llabs(bc[q]) > H) return false;
-    }
-    for (size_t q = 0; q < yc.size(); ++q) {
-        if ((uint64_t) std::llabs(yc[q]) > H || std::llabs(z_lift[q]) > z_max) return false;
-    }
-
-    const digest a_dig = operand_digest_i64(bc.data(), t_tok, k, H);
-    const digest w_dig = weight_digest_ptq1(w);
-    ts h(ds::FREIVALDS);
-    const char * tag = "dark-pouw/ct-lift-settlement/v2";
-    h.absorb(tag, strlen(tag)).absorb(root.data(), 32).absorb(a_dig.data(), 32).absorb(w_dig.data(), 32);
-    h.absorb_u64((uint64_t) t_tok).absorb_u64((uint64_t) k).absorb_u64((uint64_t) n);
-    h.absorb_u64(Q).absorb_u64(H).absorb_u64((uint64_t) z_max);
-    h.absorb(yc.data(), yc.size() * sizeof(int64_t));
-    h.absorb(z_lift.data(), z_lift.size() * sizeof(int64_t));
-    field_stream rd = h.reader();
-
-    const int NPROBE = 3;
-    const uint64_t qs[2] = {P61, M61};
-    std::vector<uint64_t> v[2];
-    for (int qi = 0; qi < 2; ++qi) {
-        v[qi].resize((size_t) n * NPROBE);
-        for (auto & e : v[qi]) e = rd.next_below(qs[qi]);
-    }
-    for (int qi = 0; qi < 2; ++qi) {
-        const uint64_t q = qs[qi];
-        const uint64_t qmod = Q % q;
-        const int64_t band = 256;
-        const int64_t nb = (n + band - 1) / band;
-        std::vector<std::vector<uint64_t>> part((size_t) nb, std::vector<uint64_t>((size_t) k * NPROBE, 0));
-        parallel_for(nb, [&](int64_t b) {
-            int8_t vals[R];
-            auto & pw = part[(size_t) b];
-            for (int64_t row = b * band; row < std::min(n, (b + 1) * band); ++row) {
-                const uint64_t * vr = &v[qi][(size_t) row * NPROBE];
-                for (int64_t l = 0; l < kt; ++l) {
-                    w.decode_block(row, l, vals);
-                    for (int e = 0; e < R; ++e) {
-                        if (vals[e] == 0) continue;
-                        const uint64_t wv = from_i64(vals[e], q);
-                        uint64_t * dst = &pw[(size_t) (l * R + e) * NPROBE];
-                        for (int s = 0; s < NPROBE; ++s) {
-                            dst[s] = addmod(dst[s], mulmod(wv, vr[s], q), q);
-                        }
-                    }
-                }
-            }
-        });
-        std::vector<uint64_t> wv((size_t) k * NPROBE, 0);
-        for (const auto & pw : part) {
-            for (size_t e = 0; e < wv.size(); ++e) wv[e] = addmod(wv[e], pw[e], q);
-        }
-        std::atomic<bool> ok{true};
-        parallel_for(t_tok, [&](int64_t row) {
-            uint64_t lhs[NPROBE] = {}, rhs[NPROBE] = {};
-            for (int64_t c = 0; c < k; ++c) {
-                const uint64_t av = from_i64(bc[(size_t) row * k + c], q);
-                for (int s = 0; s < NPROBE; ++s) lhs[s] = addmod(lhs[s], mulmod(av, wv[(size_t) c * NPROBE + s], q), q);
-            }
-            for (int64_t c = 0; c < n; ++c) {
-                const uint64_t yv = from_i64(yc[(size_t) row * n + c], q);
-                const uint64_t zv = from_i64(z_lift[(size_t) row * n + c], q);
-                const uint64_t xv = addmod(yv, mulmod(qmod, zv, q), q);
-                for (int s = 0; s < NPROBE; ++s) rhs[s] = addmod(rhs[s], mulmod(xv, v[qi][(size_t) c * NPROBE + s], q), q);
-            }
-            for (int s = 0; s < NPROBE; ++s) {
-                if (lhs[s] != rhs[s]) ok = false;
-            }
-        });
-        if (!ok) {
+        if (ct_b[(size_t) pl].size() < (size_t) t_tok * w.k || y_planes[(size_t) pl].size() < (size_t) t_tok * w.n) {
             return false;
         }
+        for (size_t i = 0; i < (size_t) t_tok * w.k; ++i) {
+            if (ct_b[(size_t) pl][i] >= pr) return false;
+        }
+        for (size_t i = 0; i < (size_t) t_tok * w.n; ++i) {
+            if (y_planes[(size_t) pl][i] >= pr) return false;
+        }
     }
-    return true;
+    cmlwe_ct tmp_ct;
+    tmp_ct.t_tok = t_tok;
+    tmp_ct.k = w.k;
+    tmp_ct.b = ct_b;
+    const weight_meta wm = compute_weight_meta(w);
+    std::vector<int32_t> zw;
+    lift_ciphertext_quotient(tmp_ct, n_planes, w, y_planes, zw, wm.col_l1_max);
+    settled_ct sct;
+    return settle_ciphertext_gemm(tmp_ct, n_planes, w, y_planes, zw.data(), root, sct, &wm);
 }
 
 void tern_weight_decode_all(const tern_weight & w, std::vector<int8_t> & out) {
@@ -2043,93 +2405,220 @@ bool cmlwe_keygen(cmlwe_key & key, int64_t k, int d, const cipher_params & cp, c
     static std::atomic<uint64_t> g_key_gen{1};
     key.gen = g_key_gen.fetch_add(1);
     for (int party = 0; party < 3; ++party) {
+        auto & s = key.s[party];
         auto & st = key.st[party];
+        s.assign((size_t) d * k, 0);
         st.assign((size_t) k * d, 0);
         parallel_for(d, [&](int64_t dd) {
             ts h(ds::KEYGEN);
             const char * tag = "compact_mlwe_sk";
             h.absorb(seed.data(), 32).absorb(tag, strlen(tag)).absorb_u32((uint32_t) party).absorb_u32((uint32_t) dd);
             field_stream fs = h.reader();
+            int8_t * srow = &s[(size_t) dd * k];
             for (int64_t col = 0; col < k; ++col) {
                 const uint32_t v = fs.next_mod(6);
-                st[(size_t) col * d + dd] = v == 0 ? -1 : (v == 1 ? 1 : 0);
+                const int8_t sv = v == 0 ? -1 : (v == 1 ? 1 : 0);
+                srow[col] = sv;
+                st[(size_t) col * d + dd] = sv;
             }
         });
     }
     return true;
 }
 
-void cmlwe_precompute_hints(const cmlwe_key & key, const tern_weight & w, cmlwe_hints & hints) {
-    GGML_ASSERT(key.k == w.k && key.d > 0);
+void cmlwe_hints::pack_i16() {
+    if (compact) {
+        return;
+    }
+    for (int p = 0; p < 3; ++p) {
+        const size_t len = u[p].size();
+        u16[p].resize(len);
+        overflow[p].clear();
+        const int32_t * src = u[p].data();
+        int16_t * dst = u16[p].data();
+        for (size_t i = 0; i < len; ++i) {
+            const int32_t v = src[i];
+            if (v >= -32767 && v <= 32767) {
+                dst[i] = (int16_t) v;
+            } else {
+                dst[i] = 0;
+                overflow[p].emplace_back((uint32_t) i, v);
+            }
+        }
+        std::vector<int32_t>().swap(u[p]);
+    }
+    compact = true;
+}
+
+size_t cmlwe_hints::bytes() const {
+    if (compact) {
+        size_t b = 0;
+        for (int p = 0; p < 3; ++p) {
+            b += u16[p].size() * sizeof(int16_t) + overflow[p].size() * sizeof(std::pair<uint32_t, int32_t>);
+        }
+        return b;
+    }
+    return (u[0].size() + u[1].size() + u[2].size()) * sizeof(int32_t);
+}
+
+void cmlwe_precompute_hints(const cmlwe_key & key, const tern_weight & w, cmlwe_hints & hints, bool pack_i16) {
+    GGML_ASSERT(key.k == w.k && key.d > 0 && w.k % 16 == 0);
     const int d = key.d;
-    const int64_t n = w.n, kt = w.k / R;
+    const int64_t k = w.k, n = w.n, kt = k / R;
+    const weight_meta wm = compute_weight_meta(w);
     hints.key_gen = key.gen;
     hints.d = d;
+    hints.k = k;
     hints.n = n;
-    for (int party = 0; party < 3; ++party) {
-        hints.u[party].assign((size_t) n * d, 0);
-        const int8_t * st = key.st[party].data(); // K x d
-        int32_t * out = hints.u[party].data();    // N x d
-        parallel_for(n, [&](int64_t col) {
-            int32_t * dst = &out[(size_t) col * d];
-            std::vector<int16_t> blk_acc((size_t) d);
-            int8_t tr[R];
-            for (int64_t l = 0; l < kt; ++l) {
-                const int32_t sc = w.qs(col, l);
-                if (sc == 0) continue;
-                ptq1_0_decode_trits(w.blocks + (size_t) (col * kt + l) * PTQ1_BLOCK_BYTES, tr);
-                std::fill(blk_acc.begin(), blk_acc.end(), 0);
-                for (int e = 0; e < R; ++e) {
-                    const int8_t tv = tr[e];
-                    if (tv == 0) continue;
-                    const int8_t * srow = &st[(size_t) (l * R + e) * d];
-                    if (tv == 1) {
-                        for (int dd = 0; dd < d; ++dd) blk_acc[dd] += srow[dd];
-                    } else {
-                        for (int dd = 0; dd < d; ++dd) blk_acc[dd] -= srow[dd];
-                    }
+    hints.col_l1_max = wm.col_l1_max;
+    hints.w_digest = wm.w_digest;
+    hints.compact = false;
+    for (int p = 0; p < 3; ++p) {
+        hints.u16[p].clear();
+        hints.overflow[p].clear();
+        hints.u[p].assign((size_t) n * d, 0);
+    }
+    // Stack [S_0 ; S_1 ; S_2] ((3 * d) x K) so each 128-row PTQ1_0 tile is decoded once across all 3 custodians.
+    std::vector<int8_t> s_all((size_t) 3 * d * k);
+    for (int p = 0; p < 3; ++p) {
+        if ((int64_t) key.s[p].size() == (int64_t) d * k) {
+            memcpy(&s_all[(size_t) p * d * k], key.s[p].data(), (size_t) d * k);
+        } else {
+            for (int dd = 0; dd < d; ++dd) {
+                for (int64_t c = 0; c < k; ++c) {
+                    s_all[((size_t) p * d + dd) * k + c] = key.st[p][(size_t) c * d + dd];
                 }
-                if (sc == 1) {
-                    for (int dd = 0; dd < d; ++dd) dst[dd] += blk_acc[dd];
-                } else {
-                    for (int dd = 0; dd < d; ++dd) dst[dd] += (int32_t) blk_acc[dd] * sc;
+            }
+        }
+    }
+    const int64_t ntiles = (n + R - 1) / R;
+    parallel_for(ntiles, [&](int64_t j) {
+        const int64_t cols_here = std::min<int64_t>(R, n - j * R);
+        const int64_t cols4 = (cols_here + 3) / 4 * 4;
+        std::vector<int8_t> wtile((size_t) cols4 * k, 0);
+        for (int64_t v = 0; v < cols_here; ++v) {
+            for (int64_t l = 0; l < kt; ++l) {
+                w.decode_block(j * R + v, l, &wtile[(size_t) v * k + l * R]);
+            }
+        }
+        std::vector<int32_t> tile_out((size_t) 3 * d * cols4);
+        gemm_i8_tn(s_all.data(), k, wtile.data(), k, 3 * d, cols4, k, tile_out.data(), cols4);
+        for (int p = 0; p < 3; ++p) {
+            int32_t * dst_p = hints.u[p].data();
+            for (int64_t v = 0; v < cols_here; ++v) {
+                int32_t * col_dst = &dst_p[(size_t) (j * R + v) * d];
+                const int32_t * src_p = &tile_out[(size_t) p * d * cols4 + v];
+                for (int dd = 0; dd < d; ++dd) {
+                    col_dst[dd] = src_p[(size_t) dd * cols4];
+                }
+            }
+        }
+    });
+    if (pack_i16) {
+        hints.pack_i16();
+    }
+}
+
+static void expand_a_rows(const digest & seed_a, uint64_t batch, int64_t t_tok, int d, uint64_t Q, std::vector<uint64_t> & a) {
+    a.resize((size_t) t_tok * d);
+    parallel_for(t_tok, [&](int64_t t) {
+        ts h(ds::KEYGEN);
+        const char * tag = "compact_mlwe_a";
+        h.absorb(seed_a.data(), 32).absorb(tag, strlen(tag)).absorb_u64(batch).absorb_u32((uint32_t) t);
+        field_stream fs = h.reader();
+        for (int q = 0; q < d; ++q) {
+            a[(size_t) t * d + q] = fs.next_below(Q);
+        }
+    });
+}
+
+bool cmlwe_prepare_encrypt(cmlwe_key & key, int64_t t_tok, const digest & seed_a, cmlwe_enc_prep & prep) {
+    if (t_tok <= 0 || key.rows_used + (uint64_t) t_tok > CMLWE_SAMPLE_CAP || !cmlwe_d_lwe_refusal(key.d, key.cp.n_planes).empty()) {
+        prep = cmlwe_enc_prep{};
+        return false;
+    }
+    key.rows_used += (uint64_t) t_tok;
+    prep.t_tok = t_tok;
+    prep.k = key.k;
+    prep.d = key.d;
+    prep.key_gen = key.gen;
+    prep.cp = key.cp;
+    prep.seed_a = seed_a;
+    prep.batch = key.batches++;
+
+    const int64_t k = key.k;
+    const int d = key.d;
+    const uint64_t Q = key.cp.q;
+    expand_a_rows(seed_a, prep.batch, t_tok, d, Q, prep.a);
+
+    // Compute (A S_p) mod Q once per custodian (3 T d K, independent of plane count) via centered 7-bit int8 limbs.
+    const int n_limbs = limbs_7b_needed(Q - 1);
+    const int64_t rows = (int64_t) n_limbs * t_tok;
+    std::vector<int8_t> alimbs((size_t) rows * d, 0);
+    parallel_for(t_tok, [&](int64_t t) {
+        int8_t dl[12];
+        for (int q = 0; q < d; ++q) {
+            split_centered_7b((int64_t) prep.a[(size_t) t * d + q], n_limbs, dl);
+            for (int m = 0; m < n_limbs; ++m) {
+                alimbs[(size_t) (m * t_tok + t) * d + q] = dl[m];
+            }
+        }
+    });
+
+    const int64_t k4 = (k + 3) / 4 * 4;
+    const int64_t cband = 256;
+    const int64_t ncb = (k4 + cband - 1) / cband;
+    for (int p = 0; p < 3; ++p) {
+        prep.as_mod_q[p].assign((size_t) t_tok * k, 0);
+        const std::vector<int8_t> * st_ptr = &key.st[p];
+        std::vector<int8_t> st_pad;
+        if (k4 != k) {
+            st_pad.assign((size_t) k4 * d, 0);
+            memcpy(st_pad.data(), key.st[p].data(), (size_t) k * d);
+            st_ptr = &st_pad;
+        }
+        parallel_for(ncb, [&](int64_t cb) {
+            const int64_t c0 = cb * cband, c1 = std::min(k4, c0 + cband);
+            std::vector<int32_t> tmp((size_t) rows * (c1 - c0));
+            gemm_i8_tn(alimbs.data(), d, st_ptr->data() + c0 * d, d, rows, c1 - c0, d, tmp.data(), c1 - c0);
+            const int64_t ce = std::min(k, c1);
+            for (int64_t t = 0; t < t_tok; ++t) {
+                for (int64_t c = c0; c < ce; ++c) {
+                    __int128 acc = 0;
+                    for (int m = n_limbs - 1; m >= 0; --m) {
+                        acc = (acc << 7) + tmp[(size_t) (m * t_tok + t) * (c1 - c0) + (c - c0)];
+                    }
+                    __int128 rem = acc % (__int128) Q;
+                    if (rem < 0) rem += (__int128) Q;
+                    prep.as_mod_q[p][(size_t) t * k + c] = (uint64_t) rem;
                 }
             }
         });
     }
+    return true;
 }
 
-bool cmlwe_encrypt(cmlwe_key & key, const int32_t * x, int64_t t_tok, const digest & seed_a, const digest seed_e[3], const digest & seed_m, cmlwe_ct & ct) {
-    if (key.rows_used + (uint64_t) t_tok > CMLWE_SAMPLE_CAP || !cmlwe_d_lwe_refusal(key.d, key.cp.n_planes).empty()) {
+bool cmlwe_encrypt_prepared(const cmlwe_enc_prep & prep, const int32_t * x, const digest seed_e[3], const digest & seed_m, cmlwe_ct & ct) {
+    if (prep.t_tok <= 0 || prep.d <= 0 || !cmlwe_d_lwe_refusal(prep.d, prep.cp.n_planes).empty()) {
         return false;
     }
-    key.rows_used += (uint64_t) t_tok;
-    const int64_t k = key.k, d = key.d;
-    const int np = key.cp.n_planes;
-    const uint64_t Q = key.cp.q;
-    ct.t_tok = t_tok;
-    ct.seed_a = seed_a;
-    ct.batch = key.batches++;
+    const int64_t t_tok = prep.t_tok, k = prep.k;
+    const int np = prep.cp.n_planes;
+    const uint64_t Q = prep.cp.q;
+    const unsigned __int128 delta = prep.cp.delta;
 
-    // public A, row by row
-    ct.a.resize((size_t) t_tok * d);
-    auto & a = ct.a;
-    parallel_for(t_tok, [&](int64_t t) {
-        ts h(ds::KEYGEN);
-        const char * tag = "compact_mlwe_a";
-        h.absorb(seed_a.data(), 32).absorb(tag, strlen(tag)).absorb_u64(ct.batch).absorb_u32((uint32_t) t);
-        field_stream fs = h.reader();
-        for (int64_t q = 0; q < d; ++q) {
-            a[(size_t) t * d + q] = fs.next_below(Q);
-        }
-    });
-    // message shares m_0, m_1 uniform mod Q, m_2 = X - m_0 - m_1; noise e_p in {-1, 0, 1}
-    std::vector<uint64_t> msh[3];
-    std::vector<int8_t> e[3];
+    ct.t_tok = t_tok;
+    ct.k = k;
+    ct.seed_a = prep.seed_a;
+    ct.batch = prep.batch;
+    ct.a = prep.a;
+    ct.as_mod_q = prep.as_mod_q;
+    ct.b_q.resize((size_t) t_tok * k);
+    ct.b.assign((size_t) np, std::vector<uint8_t>((size_t) t_tok * k));
     for (int p = 0; p < 3; ++p) {
-        msh[p].resize((size_t) t_tok * k);
-        e[p].resize((size_t) t_tok * k);
+        ct.g[p].assign((size_t) np, std::vector<uint8_t>((size_t) t_tok * k));
     }
+
     parallel_for(t_tok, [&](int64_t t) {
         field_stream fm[2], fe[3];
         for (int p = 0; p < 2; ++p) {
@@ -2141,7 +2630,7 @@ bool cmlwe_encrypt(cmlwe_key & key, const int32_t * x, int64_t t_tok, const dige
         for (int p = 0; p < 3; ++p) {
             ts h(ds::NOISE);
             const char * tag = "cmlwe_3pc_e";
-            h.absorb(seed_e[p].data(), 32).absorb(tag, strlen(tag)).absorb_u32((uint32_t) p).absorb(seed_a.data(), 32).absorb_u64(ct.batch).absorb_u32((uint32_t) t);
+            h.absorb(seed_e[p].data(), 32).absorb(tag, strlen(tag)).absorb_u32((uint32_t) p).absorb(ct.seed_a.data(), 32).absorb_u64(ct.batch).absorb_u32((uint32_t) t);
             fe[p] = h.reader();
         }
         for (int64_t c = 0; c < k; ++c) {
@@ -2149,238 +2638,391 @@ bool cmlwe_encrypt(cmlwe_key & key, const int32_t * x, int64_t t_tok, const dige
             const uint64_t m0 = fm[0].next_below(Q), m1 = fm[1].next_below(Q);
             const int64_t xv = x[q];
             const uint64_t xq = xv >= 0 ? (uint64_t) xv : Q - (uint64_t) (-xv);
-            msh[0][q] = m0;
-            msh[1][q] = m1;
-            msh[2][q] = (uint64_t) (((unsigned __int128) xq + 2 * (unsigned __int128) Q - m0 - m1) % Q);
+            const uint64_t msh[3] = {
+                m0,
+                m1,
+                (uint64_t) (((unsigned __int128) xq + 2 * (unsigned __int128) Q - m0 - m1) % Q),
+            };
+            unsigned __int128 tot = 0;
             for (int p = 0; p < 3; ++p) {
-                e[p][q] = fe[p].next_mod(4) == 0 ? (int8_t) ((int) fe[p].next_mod(2) * 2 - 1) : 0;
+                const int ep = fe[p].next_mod(4) == 0 ? ((int) fe[p].next_mod(2) * 2 - 1) : 0;
+                const uint64_t eq = ep >= 0 ? (uint64_t) ep : Q - (uint64_t) (-ep);
+                const uint64_t bp = (uint64_t) (((unsigned __int128) prep.as_mod_q[p][q] + delta * msh[p] + eq) % Q);
+                tot += bp;
+                for (int pl = 0; pl < np; ++pl) {
+                    ct.g[p][(size_t) pl][q] = (uint8_t) (prep.as_mod_q[p][q] % PRIMES[pl]);
+                }
+            }
+            const uint64_t bq = (uint64_t) (tot % Q);
+            ct.b_q[q] = bq;
+            for (int pl = 0; pl < np; ++pl) {
+                ct.b[(size_t) pl][q] = (uint8_t) (bq % PRIMES[pl]);
             }
         }
     });
-    ct.b.assign(np, std::vector<uint8_t>((size_t) t_tok * k));
-    for (int p = 0; p < 3; ++p) {
-        ct.g[p].assign(np, std::vector<uint8_t>((size_t) t_tok * k));
-    }
-    // G_p = A S_p for every plane: A's residues of all planes stacked (n_planes T rows), one pass over S_p per custodian
-    std::vector<int8_t> ac((size_t) np * t_tok * d, 0);
-    for (int pl = 0; pl < np; ++pl) {
-        const uint32_t pr = PRIMES[pl];
-        int8_t * dst = &ac[(size_t) pl * t_tok * d];
-        for (size_t q = 0; q < (size_t) t_tok * d; ++q) {
-            const uint32_t v = (uint32_t) (a[q] % pr);
-            dst[q] = (int8_t) (v > pr / 2 ? (int) v - (int) pr : (int) v);
-        }
-    }
-    for (int p = 0; p < 3; ++p) {
-        gemm_modp(ac.data(), d, key.st[p].data(), d, (int64_t) np * t_tok, k, d, 0, [&](int64_t r, int64_t c, int32_t v) {
-            const int64_t pl = r / t_tok;
-            ct.g[p][(size_t) pl][(size_t) (r % t_tok) * k + c] = mod_p(v, PRIMES[pl]);
-        });
-    }
-    for (int pl = 0; pl < np; ++pl) {
-        const uint32_t pr = PRIMES[pl];
-        const uint64_t dmod = key.cp.delta % pr;
-        auto & b = ct.b[pl];
-        parallel_for(t_tok, [&](int64_t t) {
-            for (int64_t c = 0; c < k; ++c) {
-                const size_t q = (size_t) t * k + c;
-                uint64_t acc = 0;
-                for (int p = 0; p < 3; ++p) {
-                    acc += ct.g[p][pl][q] + dmod * (msh[p][q] % pr) + (uint64_t) (e[p][q] + (int) pr);
-                }
-                b[q] = (uint8_t) (acc % pr);
-            }
-        });
-    }
     return true;
 }
 
-static void hint_partial_mod_q(const uint64_t * a, const int32_t * u_nd, int d, int64_t t_tok, int64_t n, uint64_t Q, uint64_t * out) {
-    // Split 56-bit A into two 28-bit int32 limbs when Q < 2^56 (planes <= 7) for SIMD int32->int64 accumulation.
-    const bool two_limb = Q < (1ULL << 56);
-    std::vector<int32_t> alo, ahi;
-    if (two_limb) {
-        alo.resize((size_t) t_tok * d);
-        ahi.resize((size_t) t_tok * d);
-        for (size_t i = 0; i < (size_t) t_tok * d; ++i) {
-            alo[i] = (int32_t) (a[i] & 0x0fffffffULL);
-            ahi[i] = (int32_t) (a[i] >> 28);
+bool cmlwe_encrypt(cmlwe_key & key, const int32_t * x, int64_t t_tok, const digest & seed_a, const digest seed_e[3], const digest & seed_m, cmlwe_ct & ct) {
+    cmlwe_enc_prep prep;
+    if (!cmlwe_prepare_encrypt(key, t_tok, seed_a, prep)) {
+        return false;
+    }
+    return cmlwe_encrypt_prepared(prep, x, seed_e, seed_m, ct);
+}
+
+namespace {
+static inline int64_t dot_i32_i32_simd(const int32_t * __restrict a, const int32_t * __restrict b, int d) {
+    int dd = 0;
+#if defined(__ARM_NEON)
+    int64x2_t acc0 = vdupq_n_s64(0), acc1 = vdupq_n_s64(0);
+    for (; dd + 8 <= d; dd += 8) {
+        const int32x4_t a0 = vld1q_s32(a + dd), a1 = vld1q_s32(a + dd + 4);
+        const int32x4_t b0 = vld1q_s32(b + dd), b1 = vld1q_s32(b + dd + 4);
+        acc0 = vmlal_s32(acc0, vget_low_s32(a0), vget_low_s32(b0));
+        acc1 = vmlal_high_s32(acc1, a0, b0);
+        acc0 = vmlal_s32(acc0, vget_low_s32(a1), vget_low_s32(b1));
+        acc1 = vmlal_high_s32(acc1, a1, b1);
+    }
+    const int64x2_t s = vaddq_s64(acc0, acc1);
+    int64_t res = vgetq_lane_s64(s, 0) + vgetq_lane_s64(s, 1);
+#elif defined(__AVX2__)
+    __m256i acc0 = _mm256_setzero_si256(), acc1 = _mm256_setzero_si256();
+    for (; dd + 8 <= d; dd += 8) {
+        const __m256i va = _mm256_loadu_si256((const __m256i *) (a + dd));
+        const __m256i vb = _mm256_loadu_si256((const __m256i *) (b + dd));
+        acc0 = _mm256_add_epi64(acc0, _mm256_mul_epi32(va, vb));
+        acc1 = _mm256_add_epi64(acc1, _mm256_mul_epi32(_mm256_srli_epi64(va, 32), _mm256_srli_epi64(vb, 32)));
+    }
+    const __m256i tot = _mm256_add_epi64(acc0, acc1);
+    const __m128i s = _mm_add_epi64(_mm256_castsi256_si128(tot), _mm256_extracti128_si256(tot, 1));
+    int64_t lanes[2];
+    _mm_storeu_si128((__m128i *) lanes, s);
+    int64_t res = lanes[0] + lanes[1];
+#else
+    int64_t res = 0;
+#endif
+    for (; dd < d; ++dd) {
+        res += (int64_t) a[dd] * b[dd];
+    }
+    return res;
+}
+
+static inline int64_t dot_i32_i16_simd(const int32_t * __restrict a, const int16_t * __restrict b, int d) {
+    int dd = 0;
+#if defined(__ARM_NEON)
+    int64x2_t acc0 = vdupq_n_s64(0), acc1 = vdupq_n_s64(0);
+    for (; dd + 8 <= d; dd += 8) {
+        const int16x8_t bv = vld1q_s16(b + dd);
+        const int32x4_t b0 = vmovl_s16(vget_low_s16(bv)), b1 = vmovl_high_s16(bv);
+        const int32x4_t a0 = vld1q_s32(a + dd), a1 = vld1q_s32(a + dd + 4);
+        acc0 = vmlal_s32(acc0, vget_low_s32(a0), vget_low_s32(b0));
+        acc1 = vmlal_high_s32(acc1, a0, b0);
+        acc0 = vmlal_s32(acc0, vget_low_s32(a1), vget_low_s32(b1));
+        acc1 = vmlal_high_s32(acc1, a1, b1);
+    }
+    const int64x2_t s = vaddq_s64(acc0, acc1);
+    int64_t res = vgetq_lane_s64(s, 0) + vgetq_lane_s64(s, 1);
+#elif defined(__AVX2__)
+    __m256i acc0 = _mm256_setzero_si256(), acc1 = _mm256_setzero_si256();
+    for (; dd + 8 <= d; dd += 8) {
+        const __m256i va = _mm256_loadu_si256((const __m256i *) (a + dd));
+        const __m256i vb = _mm256_cvtepi16_epi32(_mm_loadu_si128((const __m128i *) (b + dd)));
+        acc0 = _mm256_add_epi64(acc0, _mm256_mul_epi32(va, vb));
+        acc1 = _mm256_add_epi64(acc1, _mm256_mul_epi32(_mm256_srli_epi64(va, 32), _mm256_srli_epi64(vb, 32)));
+    }
+    const __m256i tot = _mm256_add_epi64(acc0, acc1);
+    const __m128i s = _mm_add_epi64(_mm256_castsi256_si128(tot), _mm256_extracti128_si256(tot, 1));
+    int64_t lanes[2];
+    _mm_storeu_si128((__m128i *) lanes, s);
+    int64_t res = lanes[0] + lanes[1];
+#else
+    int64_t res = 0;
+#endif
+    for (; dd < d; ++dd) {
+        res += (int64_t) a[dd] * b[dd];
+    }
+    return res;
+}
+} // namespace
+
+// Computes (A U_p) mod Q in [0, Q) using overflow-safe 24-bit (Q < 2^48) or 21-bit (Q < 2^63) limbs and SIMD dot products.
+static void hint_partial_mod_q_party(const uint64_t * a, int d, int64_t t_tok, uint64_t Q, const cmlwe_hints & hints, int party, uint64_t * out) {
+    const int64_t n = hints.n;
+    const bool two_limb = Q < (1ULL << 48);
+    const int n_limbs = two_limb ? 2 : 3;
+    const int shift = two_limb ? 24 : 21;
+    const uint64_t mask = (1ULL << shift) - 1;
+    std::vector<int32_t> al((size_t) n_limbs * t_tok * d);
+    for (int64_t t = 0; t < t_tok; ++t) {
+        for (int q = 0; q < d; ++q) {
+            const uint64_t v = a[(size_t) t * d + q];
+            al[(size_t) (0 * t_tok + t) * d + q] = (int32_t) (v & mask);
+            al[(size_t) (1 * t_tok + t) * d + q] = (int32_t) ((v >> shift) & mask);
+            if (!two_limb) {
+                al[(size_t) (2 * t_tok + t) * d + q] = (int32_t) (v >> (2 * shift));
+            }
         }
     }
     const int64_t chunk = 64;
     const int64_t nb = (n + chunk - 1) / chunk;
+    const bool is_compact = hints.compact;
+    const int32_t * u32 = is_compact ? nullptr : hints.u[party].data();
+    const int16_t * u16 = is_compact ? hints.u16[party].data() : nullptr;
     parallel_for(t_tok * nb, [&](int64_t task) {
-        const int64_t t = task / nb;
-        const int64_t b = task % nb;
+        const int64_t t = task / nb, b = task % nb;
         const int64_t c0 = b * chunk, c1 = std::min(n, c0 + chunk);
-        if (two_limb) {
-            const int32_t * lr = &alo[(size_t) t * d];
-            const int32_t * hr = &ahi[(size_t) t * d];
-            int64_t c = c0;
-            for (; c + 3 < c1; c += 4) {
-                const int32_t * u0 = &u_nd[(size_t) (c + 0) * d];
-                const int32_t * u1 = &u_nd[(size_t) (c + 1) * d];
-                const int32_t * u2 = &u_nd[(size_t) (c + 2) * d];
-                const int32_t * u3 = &u_nd[(size_t) (c + 3) * d];
-                int64_t l0 = 0, h0 = 0, l1 = 0, h1 = 0, l2 = 0, h2 = 0, l3 = 0, h3 = 0;
-                for (int dd = 0; dd < d; ++dd) {
-                    const int64_t al = lr[dd], ah = hr[dd];
-                    l0 += al * u0[dd]; h0 += ah * u0[dd];
-                    l1 += al * u1[dd]; h1 += ah * u1[dd];
-                    l2 += al * u2[dd]; h2 += ah * u2[dd];
-                    l3 += al * u3[dd]; h3 += ah * u3[dd];
+        const int32_t * l0 = &al[(size_t) (0 * t_tok + t) * d];
+        const int32_t * l1 = &al[(size_t) (1 * t_tok + t) * d];
+        const int32_t * l2 = two_limb ? nullptr : &al[(size_t) (2 * t_tok + t) * d];
+        for (int64_t c = c0; c < c1; ++c) {
+            int64_t s0, s1, s2 = 0;
+            if (is_compact) {
+                const int16_t * ur = &u16[(size_t) c * d];
+                s0 = dot_i32_i16_simd(l0, ur, d);
+                s1 = dot_i32_i16_simd(l1, ur, d);
+                if (!two_limb) s2 = dot_i32_i16_simd(l2, ur, d);
+            } else {
+                const int32_t * ur = &u32[(size_t) c * d];
+                s0 = dot_i32_i32_simd(l0, ur, d);
+                s1 = dot_i32_i32_simd(l1, ur, d);
+                if (!two_limb) s2 = dot_i32_i32_simd(l2, ur, d);
+            }
+            __int128 acc = (__int128) s0 + ((__int128) s1 << shift);
+            if (!two_limb) acc += (__int128) s2 << (2 * shift);
+            __int128 rem = acc % (__int128) Q;
+            if (rem < 0) rem += (__int128) Q;
+            out[(size_t) t * n + c] = (uint64_t) rem;
+        }
+    });
+    if (is_compact && !hints.overflow[party].empty()) {
+        for (const auto & kv : hints.overflow[party]) {
+            const int64_t col = kv.first / (uint32_t) d;
+            const int dd = (int) (kv.first % (uint32_t) d);
+            const int32_t val = kv.second;
+            for (int64_t t = 0; t < t_tok; ++t) {
+                const size_t o = (size_t) t * n + col;
+                __int128 cur = (__int128) out[o] + (__int128) a[(size_t) t * d + dd] * (__int128) val;
+                __int128 rem = cur % (__int128) Q;
+                if (rem < 0) rem += (__int128) Q;
+                out[o] = (uint64_t) rem;
+            }
+        }
+    }
+}
+
+void cmlwe_prepare_decrypt(const uint64_t * a, int64_t t_tok, int d, uint64_t q, const cmlwe_hints & hints, cmlwe_dec_prep & dprep) {
+    GGML_ASSERT(a != nullptr && t_tok > 0 && d == hints.d);
+    const size_t len = (size_t) t_tok * (size_t) hints.n;
+    dprep.t_tok = t_tok;
+    dprep.n = hints.n;
+    dprep.q = q;
+    dprep.key_gen = hints.key_gen;
+    dprep.w_digest = hints.w_digest;
+    for (int p = 0; p < 3; ++p) {
+        dprep.neg_au_mod_q[p].resize(len);
+        hint_partial_mod_q_party(a, d, t_tok, q, hints, p, dprep.neg_au_mod_q[p].data());
+        for (size_t i = 0; i < len; ++i) {
+            const uint64_t v = dprep.neg_au_mod_q[p][i];
+            dprep.neg_au_mod_q[p][i] = v == 0 ? 0 : q - v;
+        }
+    }
+}
+
+// Single-pass uncached custodian partial -(A S_p W) mod Q via centered 7-bit limbs of (A S_p mod Q) x L2-tiled PTQ1_0.
+// Zero tern_weight_decode_all calls, zero 7-plane G_p scans, zero per-output Garner CRT loops.
+static void uncached_neg_au_mod_q(const cmlwe_key & key, const cmlwe_ct & ct, const tern_weight & w, const int8_t * w_i8,
+                                  std::array<std::vector<uint64_t>, 3> & neg_au) {
+    const int np = key.cp.n_planes;
+    const uint64_t Q = key.cp.q, H = (Q - 1) / 2;
+    const int64_t t_tok = ct.t_tok, k = w.k, n = w.n, kt = k / R;
+    const crt_table crt(np);
+
+    // Prefer ct.g if it was explicitly modified (e.g. corruption tooth tests), else ct.as_mod_q.
+    std::array<std::vector<int64_t>, 3> as_centered;
+    for (int p = 0; p < 3; ++p) {
+        as_centered[p].resize((size_t) t_tok * k);
+        const bool have_g = (int) ct.g[p].size() >= np && ct.g[p][0].size() == (size_t) t_tok * k;
+        const bool have_as = ct.as_mod_q[p].size() == (size_t) t_tok * k;
+        GGML_ASSERT(have_g || have_as);
+        parallel_for(t_tok, [&](int64_t t) {
+            for (int64_t q = 0; q < k; ++q) {
+                const size_t idx = (size_t) t * k + q;
+                uint64_t v = have_g ? crt.reconstruct_u64(ct.g[p], idx) : ct.as_mod_q[p][idx];
+                as_centered[p][idx] = v > H ? (int64_t) v - (int64_t) Q : (int64_t) v;
+            }
+        });
+    }
+
+    const int n_limbs = limbs_7b_needed(H);
+    const int64_t rows_all = 3 * (int64_t) n_limbs * t_tok;
+    std::vector<int8_t> limbs((size_t) rows_all * k, 0);
+    for (int p = 0; p < 3; ++p) {
+        parallel_for(t_tok, [&](int64_t t) {
+            int8_t dl[12];
+            for (int64_t q = 0; q < k; ++q) {
+                split_centered_7b(as_centered[p][(size_t) t * k + q], n_limbs, dl);
+                for (int m = 0; m < n_limbs; ++m) {
+                    limbs[(size_t) ((p * n_limbs + m) * t_tok + t) * k + q] = dl[m];
                 }
-                const int64_t ls[4] = {l0, l1, l2, l3}, hs[4] = {h0, h1, h2, h3};
-                for (int j = 0; j < 4; ++j) {
-                    __int128 acc = (__int128) ls[j] + ((__int128) hs[j] << 28);
-                    __int128 rem = acc % (__int128) Q;
+            }
+        });
+        neg_au[p].assign((size_t) t_tok * n, 0);
+    }
+
+    const int64_t ntiles = (n + R - 1) / R;
+    parallel_for(ntiles, [&](int64_t j) {
+        const int64_t cols_here = std::min<int64_t>(R, n - j * R);
+        const int64_t cols4 = (cols_here + 3) / 4 * 4;
+        std::vector<int8_t> wtile;
+        const int8_t * wptr = (w_i8 && cols_here == R) ? (w_i8 + (size_t) j * R * k) : nullptr;
+        if (!wptr) {
+            wtile.assign((size_t) cols4 * k, 0);
+            for (int64_t v = 0; v < cols_here; ++v) {
+                for (int64_t l = 0; l < kt; ++l) {
+                    w.decode_block(j * R + v, l, &wtile[(size_t) v * k + l * R]);
+                }
+            }
+            wptr = wtile.data();
+        }
+        std::vector<int32_t> acc((size_t) rows_all * cols4, 0);
+        gemm_i8_tn(limbs.data(), k, wptr, k, rows_all, cols4, k, acc.data(), cols4);
+        for (int p = 0; p < 3; ++p) {
+            for (int64_t t = 0; t < t_tok; ++t) {
+                for (int64_t v = 0; v < cols_here; ++v) {
+                    __int128 s = 0;
+                    for (int m = n_limbs - 1; m >= 0; --m) {
+                        s = (s << 7) + acc[(size_t) ((p * n_limbs + m) * t_tok + t) * cols4 + v];
+                    }
+                    __int128 rem = (-s) % (__int128) Q;
                     if (rem < 0) rem += (__int128) Q;
-                    out[(size_t) t * n + c + j] = (uint64_t) rem;
+                    neg_au[p][(size_t) t * n + j * R + v] = (uint64_t) rem;
                 }
             }
-            for (; c < c1; ++c) {
-                const int32_t * urow = &u_nd[(size_t) c * d];
-                int64_t l0 = 0, h0 = 0;
-                for (int dd = 0; dd < d; ++dd) {
-                    l0 += (int64_t) lr[dd] * urow[dd];
-                    h0 += (int64_t) hr[dd] * urow[dd];
-                }
-                __int128 acc = (__int128) l0 + ((__int128) h0 << 28);
-                __int128 rem = acc % (__int128) Q;
-                if (rem < 0) rem += (__int128) Q;
-                out[(size_t) t * n + c] = (uint64_t) rem;
+        }
+    });
+}
+
+static void compute_custodian_neg_au(const cmlwe_key & key, const cmlwe_ct & ct, const tern_weight & w, const int8_t * w_i8,
+                                     const cmlwe_hints * hints, const cmlwe_dec_prep * dprep,
+                                     std::array<std::vector<uint64_t>, 3> & neg_au) {
+    const int64_t t_tok = ct.t_tok, n = w.n;
+    const uint64_t Q = key.cp.q;
+    const size_t len = (size_t) t_tok * (size_t) n;
+    if (dprep && dprep->key_gen == key.gen && dprep->t_tok == t_tok && dprep->n == n && dprep->q == Q) {
+        neg_au = dprep->neg_au_mod_q;
+        return;
+    }
+    const bool use_hints = hints && hints->key_gen == key.gen && hints->d == key.d && hints->n == n;
+    if (use_hints) {
+        std::vector<uint64_t> a_local;
+        const uint64_t * a_ptr = ct.a.size() == (size_t) t_tok * key.d ? ct.a.data() : nullptr;
+        if (!a_ptr) {
+            expand_a_rows(ct.seed_a, ct.batch, t_tok, key.d, Q, a_local);
+            a_ptr = a_local.data();
+        }
+        for (int p = 0; p < 3; ++p) {
+            neg_au[p].resize(len);
+            hint_partial_mod_q_party(a_ptr, key.d, t_tok, Q, *hints, p, neg_au[p].data());
+            for (size_t i = 0; i < len; ++i) {
+                const uint64_t v = neg_au[p][i];
+                neg_au[p][i] = v == 0 ? 0 : Q - v;
             }
-        } else {
-            const uint64_t * arow = &a[(size_t) t * d];
-            for (int64_t c = c0; c < c1; ++c) {
-                const int32_t * urow = &u_nd[(size_t) c * d];
-                __int128 acc = 0;
-                for (int dd = 0; dd < d; ++dd) {
-                    acc += (__int128) arow[dd] * (__int128) urow[dd];
-                }
-                __int128 rem = acc % (__int128) Q;
-                if (rem < 0) rem += (__int128) Q;
-                out[(size_t) t * n + c] = (uint64_t) rem;
-            }
+        }
+        return;
+    }
+    uncached_neg_au_mod_q(key, ct, w, w_i8, neg_au);
+}
+
+static bool check_settled_matches_ct(const cmlwe_key & key, const cmlwe_ct & ct, const tern_weight & w,
+                                     const settled_ct & settled, const cmlwe_hints * hints, const cmlwe_dec_prep * dprep) {
+    const int np = key.cp.n_planes;
+    const uint64_t Q = key.cp.q, H = (Q - 1) / 2;
+    if (!settled.valid || settled.t_tok != ct.t_tok || settled.k != w.k || settled.n != w.n || settled.q != Q ||
+        settled.y_c.size() != (size_t) ct.t_tok * (size_t) w.n) {
+        return false;
+    }
+    if (hints && hints->key_gen == key.gen && hints->w_digest != settled.w_digest) {
+        return false;
+    }
+    if (dprep && dprep->key_gen == key.gen && dprep->w_digest != settled.w_digest) {
+        return false;
+    }
+    const crt_table crt(np);
+    std::vector<int64_t> bc((size_t) ct.t_tok * (size_t) w.k);
+    const bool have_bq = ct.b_q.size() == bc.size();
+    for (size_t i = 0; i < bc.size(); ++i) {
+        bc[i] = have_bq ? (ct.b_q[i] > H ? (int64_t) ct.b_q[i] - (int64_t) Q : (int64_t) ct.b_q[i])
+                        : crt.reconstruct_centered(ct.b, i);
+    }
+    return signed_operand_digest(bc.data(), ct.t_tok, w.k, H) == settled.a_digest;
+}
+
+static void cmlwe_decrypt_from_yq(const cmlwe_key & key, int64_t t_tok, int64_t n, const uint64_t * y_q,
+                                  const std::array<std::vector<uint64_t>, 3> & neg_au, std::vector<int64_t> & z) {
+    const uint64_t Q = key.cp.q;
+    const int64_t delta = (int64_t) key.cp.delta;
+    const size_t len = (size_t) t_tok * (size_t) n;
+    z.resize(len);
+    const int64_t chunk = 256;
+    const int64_t nb = (n + chunk - 1) / chunk;
+    parallel_for(t_tok * nb, [&](int64_t task) {
+        const int64_t t = task / nb, b = task % nb;
+        const int64_t c0 = b * chunk, c1 = std::min(n, c0 + chunk);
+        for (int64_t c = c0; c < c1; ++c) {
+            const size_t q = (size_t) t * n + c;
+            const unsigned __int128 s = (unsigned __int128) y_q[q] + neg_au[0][q] + neg_au[1][q] + neg_au[2][q];
+            const uint64_t xv = (uint64_t) (s % Q);
+            const int64_t cv = xv > Q / 2 ? (int64_t) xv - (int64_t) Q : (int64_t) xv;
+            z[q] = cv >= 0 ? (cv + delta / 2) / delta : -((-cv + delta / 2) / delta);
         }
     });
 }
 
 void cmlwe_decrypt(const cmlwe_key & key, const cmlwe_ct & ct, const tern_weight & w, const std::vector<std::vector<uint8_t>> & y,
-                   std::vector<int64_t> & z, cmlwe_dec_timing & tm, const int8_t * w_i8, const cmlwe_hints * hints) {
+                   std::vector<int64_t> & z, cmlwe_dec_timing & tm, const int8_t * w_i8,
+                   const cmlwe_hints * hints, const cmlwe_dec_prep * dprep) {
     const int np = key.cp.n_planes;
-    const int64_t t_tok = ct.t_tok, k = w.k, n = w.n, t4 = (t_tok + 3) / 4 * 4;
-    const uint64_t Q = key.cp.q;
-    const int64_t delta = (int64_t) key.cp.delta;
-    const bool use_hints = hints && hints->key_gen == key.gen && hints->d == key.d && hints->n == n && ct.a.size() == (size_t) t_tok * key.d;
+    const int64_t t_tok = ct.t_tok, n = w.n;
     double t0 = now_ms();
-    if (use_hints) {
-        const size_t len = (size_t) t_tok * n;
-        std::array<std::vector<uint64_t>, 3> part;
-        for (int p = 0; p < 3; ++p) {
-            part[p].resize(len);
-            hint_partial_mod_q(ct.a.data(), hints->u[p].data(), key.d, t_tok, n, Q, part[p].data());
-        }
-        tm.custodian_ms = now_ms() - t0;
-        t0 = now_ms();
-        uint64_t inv[9] = {};
-        {
-            uint64_t P = 1;
-            for (int pl = 0; pl < np; ++pl) {
-                const uint32_t pr = PRIMES[pl];
-                const uint64_t pm = P % pr;
-                uint64_t iv = 1;
-                for (uint32_t e = pr - 2, b = (uint32_t) pm; e; e >>= 1, b = (uint32_t) ((uint64_t) b * b % pr)) {
-                    if (e & 1) iv = iv * b % pr;
-                }
-                inv[pl] = iv;
-                P *= pr;
-            }
-        }
-        z.resize(len);
-        const int64_t chunk = 256;
-        const int64_t nb = (n + chunk - 1) / chunk;
-        parallel_for(t_tok * nb, [&](int64_t task) {
-            const int64_t t = task / nb, b = task % nb;
-            const int64_t c0 = b * chunk, c1 = std::min(n, c0 + chunk);
-            for (int64_t c = c0; c < c1; ++c) {
-                const size_t q = (size_t) t * n + c;
-                uint64_t yv = y[0][q], P = PRIMES[0];
-                for (int pl = 1; pl < np; ++pl) {
-                    const uint32_t pr = PRIMES[pl];
-                    const uint64_t diff = (y[pl][q] + pr - yv % pr) % pr;
-                    yv += (diff * inv[pl] % pr) * P;
-                    P *= pr;
-                }
-                const unsigned __int128 ps = (unsigned __int128) part[0][q] + part[1][q] + part[2][q];
-                const uint64_t pmod = (uint64_t) (ps % Q);
-                const uint64_t xv = yv >= pmod ? yv - pmod : yv + Q - pmod;
-                const int64_t cv = xv > Q / 2 ? (int64_t) xv - (int64_t) Q : (int64_t) xv;
-                z[q] = cv >= 0 ? (cv + delta / 2) / delta : -((-cv + delta / 2) / delta);
-            }
-        });
-        tm.combine_ms = now_ms() - t0;
-        return;
-    }
-    std::vector<int8_t> wdec;
-    if (!w_i8) {
-        tern_weight_decode_all(w, wdec);
-        w_i8 = wdec.data();
-    }
-    const int8_t * wi_p = w_i8;
-    // residue of Y - sum_p G_p W per plane
-    std::vector<std::vector<uint8_t>> res(np, std::vector<uint8_t>((size_t) t_tok * n));
-    for (int pl = 0; pl < np; ++pl) {
-        const uint32_t pr = PRIMES[pl];
-        std::vector<int32_t> part((size_t) t_tok * n, 0);
-        for (int p = 0; p < 3; ++p) {
-            std::vector<int8_t> gc((size_t) t4 * k, 0);
-            center_bytes(ct.g[p][pl].data(), gc.data(), (size_t) t_tok * k, pr);
-            gemm_modp(gc.data(), k, wi_p, k, t4, n, k, pr, [&](int64_t r, int64_t c, int32_t v) {
-                if (r < t_tok) {
-                    part[(size_t) r * n + c] += mod_p(v, pr);
-                }
-            });
-        }
-        for (size_t q = 0; q < part.size(); ++q) {
-            res[pl][q] = mod_p((int64_t) y[pl][q] - part[q], pr);
-        }
-    }
+    std::array<std::vector<uint64_t>, 3> neg_au;
+    compute_custodian_neg_au(key, ct, w, w_i8, hints, dprep, neg_au);
     tm.custodian_ms = now_ms() - t0;
+
     t0 = now_ms();
-    // Garner CRT -> centered mod Q -> round(./Delta)
-    uint64_t inv[9] = {};
-    {
-        uint64_t P = 1;
-        for (int pl = 0; pl < np; ++pl) {
-            const uint32_t pr = PRIMES[pl];
-            const uint64_t pm = P % pr;
-            uint64_t iv = 1;
-            for (uint32_t e = pr - 2, b = (uint32_t) pm; e; e >>= 1, b = (uint32_t) ((uint64_t) b * b % pr)) {
-                if (e & 1) {
-                    iv = iv * b % pr;
-                }
-            }
-            inv[pl] = iv;
-            P *= pr;
-        }
-    }
-    z.resize((size_t) t_tok * n);
+    const crt_table crt(np);
+    std::vector<uint64_t> yq((size_t) t_tok * (size_t) n);
     parallel_for(t_tok, [&](int64_t t) {
         for (int64_t c = 0; c < n; ++c) {
-            const size_t q = (size_t) t * n + c;
-            uint64_t xv = res[0][q], P = PRIMES[0];
-            for (int pl = 1; pl < np; ++pl) {
-                const uint32_t pr = PRIMES[pl];
-                const uint64_t diff = (res[pl][q] + pr - xv % pr) % pr;
-                xv += (diff * inv[pl] % pr) * P;
-                P *= pr;
-            }
-            const int64_t cv = xv > Q / 2 ? (int64_t) xv - (int64_t) Q : (int64_t) xv;
-            z[q] = cv >= 0 ? (cv + delta / 2) / delta : -((-cv + delta / 2) / delta);
+            const size_t idx = (size_t) t * n + c;
+            yq[idx] = crt.reconstruct_u64(y, idx);
         }
     });
+    cmlwe_decrypt_from_yq(key, t_tok, n, yq.data(), neg_au, z);
     tm.combine_ms = now_ms() - t0;
+}
+
+bool cmlwe_decrypt_settled(const cmlwe_key & key, const cmlwe_ct & ct, const tern_weight & w, const settled_ct & settled,
+                           std::vector<int64_t> & z, cmlwe_dec_timing & tm, const cmlwe_hints * hints,
+                           const cmlwe_dec_prep * dprep) {
+    if (!check_settled_matches_ct(key, ct, w, settled, hints, dprep)) {
+        return false;
+    }
+    const int64_t t_tok = ct.t_tok, n = w.n;
+    const uint64_t Q = key.cp.q;
+    double t0 = now_ms();
+    std::array<std::vector<uint64_t>, 3> neg_au;
+    compute_custodian_neg_au(key, ct, w, nullptr, hints, dprep, neg_au);
+    tm.custodian_ms = now_ms() - t0;
+
+    t0 = now_ms();
+    std::vector<uint64_t> yq(settled.y_c.size());
+    for (size_t i = 0; i < yq.size(); ++i) {
+        yq[i] = settled.y_c[i] >= 0 ? (uint64_t) settled.y_c[i] : Q - (uint64_t) (-settled.y_c[i]);
+    }
+    cmlwe_decrypt_from_yq(key, t_tok, n, yq.data(), neg_au, z);
+    tm.combine_ms = now_ms() - t0;
+    return true;
 }
 
 // ---------------------------------------------------------------- 3-party joint rounding
@@ -2433,7 +3075,6 @@ std::array<uint64_t, 3> joint_round::round_entry(size_t idx, const uint64_t u[3]
     const uint32_t db = delta_bits;
     const uint64_t lo_mask = (1ULL << (db - 1)) - 1, full_mask = (1ULL << db) - 1;
     const int d = (int) (idx % 3), a = (int) ((idx + 1) % 3), b = (int) ((idx + 2) % 3);
-    // dealer's correlated randomness: pad for the opening mod Q and its wrap bit, split over the pair
     const uint64_t r_lo = stq.next_below(h);
     const uint64_t bit = stq.next_u64() & 1;
     const uint64_t pad_q = r_lo + bit * (h + 1);
@@ -2453,7 +3094,6 @@ std::array<uint64_t, 3> joint_round::round_entry(size_t idx, const uint64_t u[3]
     const __int128 x_pos_a = (__int128) z_open - r_lo_a + bit_a * k_coeff;
     const __int128 x_pos_b = -r_lo_b + bit_b * k_coeff;
 
-    // shares of x mod Delta (top bit known to be 0) through a masked opening mod 2^delta_bits
     const uint64_t r_low = stp.next_u64() & lo_mask;
     const uint64_t b_low = stp.next_u64() & 1;
     const uint64_t pad_low = (r_low + (b_low << (db - 1))) & full_mask;
@@ -2486,25 +3126,51 @@ std::array<uint64_t, 3> joint_round::round_entry(size_t idx, const uint64_t u[3]
     return out;
 }
 
-static cipher_params choose_params_3pc_bounds(int64_t k, double col_l2sq_max, double col_l1_max, int wmax, int x_max, int e_max, int64_t entries) {
-    // Bernstein tail for e = e_0 + e_1 + e_2 (Var(e_k) = 3/4, |e_k| <= e_max) targeting fail <= 2^-64 per batch.
-    const double t_log = std::log(2.0) * (65.0 + std::log2((double) std::max<int64_t>(entries, 1)));
-    const double var = 0.75 * std::max(col_l2sq_max, 1.0);
-    const double m_term = (double) e_max * std::max(wmax, 1);
-    const double half_b = m_term * t_log / 3.0;
-    const double tau = half_b + std::sqrt(half_b * half_b + 2.0 * var * t_log);
-    uint32_t db = 2;
-    while ((double) (1ULL << db) <= 4.0 * tau) {
-        ++db;
+double bernstein_tail_log2(double variance, double max_abs, double tau) {
+    if (tau <= 0.0) {
+        return 1.0;
     }
-    const double cs_bound = (double) x_max * std::sqrt((double) k) * std::sqrt(std::max(col_l2sq_max, 1.0));
-    const double l1_bound = (double) x_max * std::max(col_l1_max, 1.0);
-    const uint64_t m_bias = std::max<uint64_t>(1, (uint64_t) std::ceil(std::min(l1_bound, cs_bound)));
+    const double v = std::max(variance, 1e-12);
+    const double b = std::max(max_abs, 0.0);
+    return 1.0 - (tau * tau) / (2.0 * (v + b * tau / 3.0) * std::log(2.0));
+}
+
+static cipher_params choose_params_3pc_bounds(int64_t k, double col_l2sq_max, double col_l1_max, int wmax, int x_max, int e_max, int64_t entries) {
+    // Bernstein sub-Gaussian tail bound: per-entry P < 2^-80 AND union over `entries` <= 2^-64 (matching Dec5Plan):
+    //   target_log2 = min(-80.0, -64.0 - log2(entries)).
+    const double log2_union = std::log2((double) std::max<int64_t>(entries, 1));
+    const double target_log2 = std::min(-80.0, -64.0 - log2_union);
+    const double sigma_e2 = 0.75 * ((double) e_max / 3.0) * ((double) e_max / 3.0);
+    const double var_e = sigma_e2 * std::max(col_l2sq_max, 1.0);
+    const double b_e = (double) std::max(e_max, 1) * (double) std::max(wmax, 1);
+    const double wc_noise = (double) std::max(e_max, 1) * std::max(col_l1_max, 1.0);
+    uint32_t db = 2;
+    for (; db <= 40; ++db) {
+        const double tau = (double) ((1ULL << db) / 4) - 1.0;
+        if (tau > wc_noise || (tau > 0.0 && bernstein_tail_log2(var_e, b_e, tau) <= target_log2)) {
+            break;
+        }
+    }
+
+    const double var_m = (double) x_max * (double) x_max * std::max(col_l2sq_max, 1.0);
+    const double b_m = (double) std::max(x_max, 1) * (double) std::max(wmax, 1);
+    const double t_ln = std::log(2.0) * (1.0 - target_log2);
+    const double half_bm = b_m * t_ln / 3.0;
+    const double bern_m = half_bm + std::sqrt(half_bm * half_bm + 2.0 * var_m * t_ln);
+    const double l1_m = (double) std::max(x_max, 1) * std::max(col_l1_max, 1.0);
+    const uint64_t m_need = std::max<uint64_t>(1, (uint64_t) std::ceil(std::min(l1_m, bern_m)));
+
     uint64_t q = 1;
     for (int n = 1; n <= 9; ++n) {
         q *= PRIMES[n - 1];
+        const uint64_t h = (q - 1) / 2, delta = 1ULL << db;
+        if (delta >= h) continue;
+        const uint64_t window = (h - delta / 2) / delta;
+        const uint64_t max_sym = window >= 2 ? (window - 1) / 2 : 0;
+        if (max_sym < m_need) continue;
+        const uint64_t m_bias = std::min<uint64_t>((uint64_t) std::ceil(l1_m), max_sym);
         if (joint_round::refusal(q, db, m_bias).empty() && joint_round(q, db, m_bias).msg_max() >= (int64_t) m_bias) {
-            return {n, q, 1ULL << db, m_bias};
+            return {n, q, delta, m_bias};
         }
     }
     GGML_ABORT("dark-pouw: no plane count covers the 3-party combine at K=%lld wmax=%d", (long long) k, wmax);
@@ -2546,110 +3212,30 @@ cipher_params choose_params_3pc_weight(const tern_weight & w, int x_max, int e_m
     return choose_params_3pc_bounds(w.k, max_l2, max_l1, wmax, x_max, e_max, entries);
 }
 
-// Custodian p's partials G_p W of every plane (T x N residues each), in one pass over W: its n_planes T rows stacked.
-static void custodian_partials(const cmlwe_ct & ct, int p, int np, int64_t k, int64_t n, const int8_t * w_i8, std::vector<std::vector<uint8_t>> & out) {
-    const int64_t t_tok = ct.t_tok, rows = (int64_t) np * t_tok;
-    std::vector<int8_t> gc((size_t) rows * k, 0);
-    for (int pl = 0; pl < np; ++pl) center_bytes(ct.g[p][pl].data(), &gc[(size_t) pl * t_tok * k], (size_t) t_tok * k, PRIMES[pl]);
-    out.assign((size_t) np, std::vector<uint8_t>((size_t) t_tok * n, 0));
-    gemm_modp(gc.data(), k, w_i8, k, rows, n, k, 0, [&](int64_t r, int64_t c, int32_t v) {
-        const int64_t pl = r / t_tok;
-        out[(size_t) pl][(size_t) (r % t_tok) * n + c] = mod_p(v, PRIMES[pl]);
-    });
-}
-
-// Garner CRT of per-plane residues into [0, Q).
-struct garner {
-    int np = 0;
-    uint64_t inv[9] = {};
-    explicit garner(int n_planes) : np(n_planes) {
-        uint64_t P = 1;
-        for (int pl = 0; pl < np; ++pl) {
-            const uint32_t pr = PRIMES[pl];
-            const uint64_t pm = P % pr;
-            uint64_t iv = 1;
-            for (uint32_t e = pr - 2, b = (uint32_t) pm; e; e >>= 1, b = (uint32_t) ((uint64_t) b * b % pr)) {
-                if (e & 1) iv = iv * b % pr;
-            }
-            inv[pl] = iv;
-            P *= pr;
-        }
-    }
-    uint64_t operator()(const std::vector<std::vector<uint8_t>> & res, size_t q) const {
-        uint64_t xv = res[0][q], P = PRIMES[0];
-        for (int pl = 1; pl < np; ++pl) {
-            const uint32_t pr = PRIMES[pl];
-            const uint64_t diff = (res[pl][q] + pr - xv % pr) % pr;
-            xv += (diff * inv[pl] % pr) * P;
-            P *= pr;
-        }
-        return xv;
-    }
-};
-
-bool cmlwe_decrypt_3pc(const cmlwe_key & key, const cmlwe_ct & ct, const tern_weight & w, const std::vector<std::vector<uint8_t>> & y,
-                       const digest & mask_seed, cmlwe_shares & sh, std::vector<int64_t> & z_client, cmlwe_dec_timing & tm,
-                       const int8_t * w_i8, const cmlwe_hints * hints) {
-    const int np = key.cp.n_planes;
-    const int64_t t_tok = ct.t_tok, k = w.k, n = w.n;
+static bool cmlwe_combine_3pc_from_yq(const cmlwe_key & key, int64_t t_tok, int64_t k, int64_t n, const uint64_t * y_q,
+                                      std::array<std::vector<uint64_t>, 3> & u, const digest & mask_seed,
+                                      cmlwe_shares & sh, std::vector<int64_t> & z_client) {
     const uint64_t Q = key.cp.q;
-    const size_t len = (size_t) t_tok * n;
+    const size_t len = (size_t) t_tok * (size_t) n;
     uint32_t db = 0;
     while ((1ULL << db) < key.cp.delta) ++db;
     GGML_ASSERT((1ULL << db) == key.cp.delta);
-    const uint64_t m_bias = key.cp.m_bias ? key.cp.m_bias : (uint64_t) k * 127u * 127u;
+    const uint64_t h = (Q - 1) / 2;
+    const uint64_t window = (h - key.cp.delta / 2) / key.cp.delta;
+    const uint64_t max_sym = window >= 2 ? (window - 1) / 2 : 0;
+    const uint64_t m_bias = key.cp.m_bias ? key.cp.m_bias : std::min<uint64_t>((uint64_t) k * 127u * 127u, max_sym);
     const std::string why = joint_round::refusal(Q, db, m_bias);
     if (!why.empty()) {
         GGML_ABORT("dark-pouw: 3-party combine refused for K=%lld (%s); keys must come from choose_params_3pc", (long long) k, why.c_str());
     }
     const joint_round jr(Q, db, m_bias);
     GGML_ASSERT(jr.msg_max() >= (int64_t) m_bias);
-    const garner crt(np);
-    const bool use_hints = hints && hints->key_gen == key.gen && hints->d == key.d && hints->n == n && ct.a.size() == (size_t) t_tok * key.d;
 
-    double t0 = now_ms();
-    std::array<std::vector<uint64_t>, 3> u;
-    if (use_hints) {
-        for (int p = 0; p < 3; ++p) {
-            u[p].resize(len);
-            hint_partial_mod_q(ct.a.data(), hints->u[p].data(), key.d, t_tok, n, Q, u[p].data());
-            const int64_t chunk = 256;
-            const int64_t nb = (n + chunk - 1) / chunk;
-            parallel_for(t_tok * nb, [&](int64_t task) {
-                const int64_t t = task / nb, b = task % nb;
-                const int64_t c0 = b * chunk, c1 = std::min(n, c0 + chunk);
-                for (int64_t c = c0; c < c1; ++c) {
-                    const size_t q = (size_t) t * n + c;
-                    uint64_t v = u[p][q] == 0 ? 0 : Q - u[p][q];
-                    if (p == 0) v = (uint64_t) (((unsigned __int128) v + crt(y, q) + jr.offset()) % Q);
-                    u[p][q] = v;
-                }
-            });
-        }
-    } else {
-        std::vector<int8_t> wdec;
-        if (!w_i8) {
-            tern_weight_decode_all(w, wdec);
-            w_i8 = wdec.data();
-        }
-        for (int p = 0; p < 3; ++p) {
-            std::vector<std::vector<uint8_t>> part;
-            custodian_partials(ct, p, np, k, n, w_i8, part);
-            u[p].resize(len);
-            parallel_for(t_tok, [&](int64_t t) {
-                for (int64_t c = 0; c < n; ++c) {
-                    const size_t q = (size_t) t * n + c;
-                    uint64_t v = (Q - crt(part, q)) % Q;
-                    if (p == 0) v = (uint64_t) (((unsigned __int128) v + crt(y, q) + jr.offset()) % Q);
-                    u[p][q] = v;
-                }
-            });
-        }
+    const uint64_t off = jr.offset();
+    for (size_t q = 0; q < len; ++q) {
+        u[0][q] = (uint64_t) (((unsigned __int128) u[0][q] + y_q[q] + off) % Q);
     }
-    tm.custodian_ms = now_ms() - t0;
 
-    // joint rounding, one dealer stream pair per 64 entries (entry idx has dealer idx mod 3)
-    t0 = now_ms();
     for (auto & v : sh.z) v.assign(len, 0);
     parallel_for((int64_t) ((len + 63) / 64), [&](int64_t blk) {
         field_stream stq, stp;
@@ -2660,7 +3246,6 @@ bool cmlwe_decrypt_3pc(const cmlwe_key & key, const cmlwe_ct & ct, const tern_we
             for (int p = 0; p < 3; ++p) sh.z[p][idx] = o[p];
         }
     });
-    // client: sum of the three shares, centered; a value outside the message window is a decryption failure
     z_client.resize(len);
     bool in_window = true;
     for (size_t q = 0; q < len; ++q) {
@@ -2669,8 +3254,54 @@ bool cmlwe_decrypt_3pc(const cmlwe_key & key, const cmlwe_ct & ct, const tern_we
         in_window &= v >= -(int64_t) m_bias && v <= (int64_t) m_bias;
         z_client[q] = v;
     }
-    tm.combine_ms = now_ms() - t0;
     return in_window;
+}
+
+bool cmlwe_decrypt_3pc(const cmlwe_key & key, const cmlwe_ct & ct, const tern_weight & w, const std::vector<std::vector<uint8_t>> & y,
+                       const digest & mask_seed, cmlwe_shares & sh, std::vector<int64_t> & z_client, cmlwe_dec_timing & tm,
+                       const int8_t * w_i8, const cmlwe_hints * hints, const cmlwe_dec_prep * dprep) {
+    const int np = key.cp.n_planes;
+    const int64_t t_tok = ct.t_tok, k = w.k, n = w.n;
+    double t0 = now_ms();
+    std::array<std::vector<uint64_t>, 3> u;
+    compute_custodian_neg_au(key, ct, w, w_i8, hints, dprep, u);
+    tm.custodian_ms = now_ms() - t0;
+
+    t0 = now_ms();
+    const crt_table crt(np);
+    std::vector<uint64_t> yq((size_t) t_tok * (size_t) n);
+    parallel_for(t_tok, [&](int64_t t) {
+        for (int64_t c = 0; c < n; ++c) {
+            const size_t idx = (size_t) t * n + c;
+            yq[idx] = crt.reconstruct_u64(y, idx);
+        }
+    });
+    const bool ok = cmlwe_combine_3pc_from_yq(key, t_tok, k, n, yq.data(), u, mask_seed, sh, z_client);
+    tm.combine_ms = now_ms() - t0;
+    return ok;
+}
+
+bool cmlwe_decrypt_3pc_settled(const cmlwe_key & key, const cmlwe_ct & ct, const tern_weight & w, const settled_ct & settled,
+                               const digest & mask_seed, cmlwe_shares & sh, std::vector<int64_t> & z_client, cmlwe_dec_timing & tm,
+                               const cmlwe_hints * hints, const cmlwe_dec_prep * dprep) {
+    if (!check_settled_matches_ct(key, ct, w, settled, hints, dprep)) {
+        return false;
+    }
+    const int64_t t_tok = ct.t_tok, k = w.k, n = w.n;
+    const uint64_t Q = key.cp.q;
+    double t0 = now_ms();
+    std::array<std::vector<uint64_t>, 3> u;
+    compute_custodian_neg_au(key, ct, w, nullptr, hints, dprep, u);
+    tm.custodian_ms = now_ms() - t0;
+
+    t0 = now_ms();
+    std::vector<uint64_t> yq(settled.y_c.size());
+    for (size_t i = 0; i < yq.size(); ++i) {
+        yq[i] = settled.y_c[i] >= 0 ? (uint64_t) settled.y_c[i] : Q - (uint64_t) (-settled.y_c[i]);
+    }
+    const bool ok = cmlwe_combine_3pc_from_yq(key, t_tok, k, n, yq.data(), u, mask_seed, sh, z_client);
+    tm.combine_ms = now_ms() - t0;
+    return ok;
 }
 
 // ---------------------------------------------------------------- threads, misc

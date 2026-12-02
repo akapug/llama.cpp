@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace dpw {
@@ -72,6 +73,7 @@ struct merkle {
     // Same tree for leaves = prefix ++ suffix leaves, reusing the suffix's cached levels 0 .. l for the largest
     // l <= cached_levels with 2^l dividing prefix.size() (so no suffix node straddles the boundary).
     void build_split(std::vector<digest> prefix, const merkle_suffix & suffix);
+    void build_split(std::vector<digest> prefix, const merkle & suffix_tree);
     digest root() const { return levels.back()[0]; }
     digest node(int l, size_t i) const;
     std::vector<digest> path(size_t idx) const;
@@ -177,6 +179,7 @@ struct job {
     void commit(const std::vector<digest> * w_leaves = nullptr);
     // Same root and paths as commit(), with the weight leaves' lower tree levels taken from a per-weight cache.
     void commit_cached(const merkle_suffix & w_tree);
+    void commit_cached(const merkle & w_tree);
     size_t leaf_idx_a(int t, int bi, int bl, int su) const;
     size_t leaf_idx_b(int t, int bl, int bj, int sv) const;
 };
@@ -254,12 +257,16 @@ struct registered_weight {
 // factorization is exact and a low-rank block makes the A' W half cheap; this filters those. It does not make a
 // structured block that passes it (a permutation) expensive.
 constexpr int RANK_SLACK = 1; // real Bonsai 27B layer-0 blocks have rank >= 127 of 128
-constexpr int KRON_MIN_RANK = 12; // 16 x 16 Kronecker unfolding min rank (rejects H_128 rank 1, A_2 (x) B_64 rank <= 4)
+constexpr int SUB_BLOCK_R = 32;
+constexpr int MIN_OFFDIAG_SUB_RANK = 24;
+constexpr int KRON_MIN_RANK = 12;
 static_assert(R >= RANK_SLACK, "tile size below the rank slack");
-// Rank of an r x r matrix over GF(p) (entries reduced mod p first).
+// Rank of a rows x cols or r x r matrix over GF(p) (entries reduced mod p first).
+int rank_rect_mod_p(const uint8_t * m, int rows, int cols, uint32_t p);
 int rank_mod_p(const uint8_t * m, int r, uint32_t p);
 // Structural admissibility on an r x r block over GF(p): full rank >= r - RANK_SLACK,
-// all 12 off-diagonal (r/4) x (r/4) sub-blocks >= 3*(r/4)/4, and 16 x 16 Kronecker unfolding >= KRON_MIN_RANK.
+// all 12 off-diagonal (r/4) x (r/4) sub-blocks >= 3*(r/4)/4, and multi-scale Van Loan-Pitsianis
+// Kronecker rearrangement across all nontrivial power-of-two factorizations of r.
 bool block_admissible(const uint8_t * block, int r, uint32_t p);
 // The record and, if tree is given, the tree whose paths open B strips against it.
 registered_weight register_weight(const tern_weight & w, int n_planes, merkle * tree = nullptr);
@@ -312,9 +319,9 @@ std::string hex(const uint8_t * d, size_t n);
 constexpr uint64_t CMLWE_SAMPLE_CAP = 1ull << 16;
 
 // Smallest LWE dimension d for a key over Q = PRIMES[0] * ... * PRIMES[n_planes - 1]: at least 128-bit
-// BOTH classical AND quantum core-SVP against one corrupt custodian (primal uSVP, dual, hybrid).
-//   planes <= 5: 2560 (5: 179+ classical / 161+ quantum)   6: 2560 (149.5 / 134.8)
-//   7: 3072 (157.0 / 141.6)   8: 3584 (162.9 / 147.0)   9: 4096 (167.9 / 151.6)
+// BOTH classical AND quantum core-SVP against one corrupt custodian (primal uSVP, dual, hybrid, m <= 2^16):
+//   planes <= 4: 2560 (>= 236 classical / >= 213 quantum)   5: 2560 (187.6 / 168.6; d=2048 is 125.9 qu)
+//   6: 2560 (149.5 / 134.8)   7: 3072 (157.0 / 141.6)   8: 3584 (162.9 / 147.0)   9: 4096 (167.9 / 151.6)
 constexpr int CMLWE_D_LWE_BY_PLANES[10] = {0, 2560, 2560, 2560, 2560, 2560, 2560, 3072, 3584, 4096};
 int min_secure_d_lwe(int n_planes);
 // Empty when a key of dimension d over n_planes planes is allowed (d % 16 == 0 and
@@ -325,6 +332,7 @@ struct cmlwe_key {
     int      d = 0;
     int64_t  k = 0;
     cipher_params cp{};
+    std::array<std::vector<int8_t>, 3> s;  // S_p, d x K, entries in {-1, 0, 1}
     std::array<std::vector<int8_t>, 3> st; // S_p^T, K x d, entries in {-1, 0, 1}
     uint64_t rows_used = 0;
     uint64_t batches = 0;
@@ -334,24 +342,56 @@ struct cmlwe_key {
 // cmlwe_d_lwe_refusal rejects.
 [[nodiscard]] bool cmlwe_keygen(cmlwe_key & key, int64_t k, int d, const cipher_params & cp, const digest & seed);
 
-// Precomputed custodian hints U_p = S_p W (stored N x d int32) for exact mod-Q partial decryption A U_p mod Q.
+// Precomputed custodian hints U_p = S_p W (stored N x d int32, or losslessly packed as int16 + sparse int32 outliers)
+// for exact mod-Q partial decryption -(A U_p mod Q).
 struct cmlwe_hints {
     uint64_t key_gen = 0;
     int      d = 0;
-    int64_t  n = 0;
-    std::array<std::vector<int32_t>, 3> u; // party p: N x d int32
-    size_t bytes() const { return (u[0].size() + u[1].size() + u[2].size()) * sizeof(int32_t); }
+    int64_t  k = 0, n = 0;
+    uint64_t col_l1_max = 0;
+    digest   w_digest{};
+    bool     compact = false;
+    std::array<std::vector<int32_t>, 3> u;   // party p: N x d int32 when !compact
+    std::array<std::vector<int16_t>, 3> u16; // party p: N x d int16 when compact
+    std::array<std::vector<std::pair<uint32_t, int32_t>>, 3> overflow; // exact int32 outliers |v| > 32767
+    void pack_i16();
+    size_t bytes() const;
 };
-void cmlwe_precompute_hints(const cmlwe_key & key, const tern_weight & w, cmlwe_hints & hints);
+void cmlwe_precompute_hints(const cmlwe_key & key, const tern_weight & w, cmlwe_hints & hints, bool pack_i16 = false);
+
+// Input-independent precomputation of (A, A S_p mod Q, -(A U_p) mod Q) from (seed_a, batch) before X arrives.
+struct cmlwe_enc_prep {
+    int64_t  t_tok = 0, k = 0;
+    int      d = 0;
+    uint64_t key_gen = 0;
+    cipher_params cp{};
+    digest   seed_a{};
+    uint64_t batch = 0;
+    std::vector<uint64_t> a;                        // T x d in [0, Q)
+    std::array<std::vector<uint64_t>, 3> as_mod_q;  // custodian p's (A S_p) mod Q, T x K
+};
+[[nodiscard]] bool cmlwe_prepare_encrypt(cmlwe_key & key, int64_t t_tok, const digest & seed_a, cmlwe_enc_prep & prep);
+
+struct cmlwe_dec_prep {
+    int64_t  t_tok = 0, n = 0;
+    uint64_t q = 0;
+    uint64_t key_gen = 0;
+    digest   w_digest{};
+    std::array<std::vector<uint64_t>, 3> neg_au_mod_q; // custodian p's -(A U_p) mod Q, T x N
+};
+void cmlwe_prepare_decrypt(const uint64_t * a, int64_t t_tok, int d, uint64_t q, const cmlwe_hints & hints, cmlwe_dec_prep & dprep);
 
 struct cmlwe_ct {
-    int64_t t_tok = 0;
+    int64_t t_tok = 0, k = 0;
     digest  seed_a{};
     uint64_t batch = 0;
     std::vector<uint64_t> a;                             // T x d in [0, Q)
+    std::vector<uint64_t> b_q;                           // T x K in [0, Q)
     std::vector<std::vector<uint8_t>> b;                 // per plane, T x K: what the miner sees
-    std::array<std::vector<std::vector<uint8_t>>, 3> g;  // custodian p, per plane, T x K
+    std::array<std::vector<uint64_t>, 3> as_mod_q;       // custodian p's (A S_p) mod Q, T x K
+    std::array<std::vector<std::vector<uint8_t>>, 3> g;  // optional per-plane G_p (populated only if requested for legacy tests)
 };
+[[nodiscard]] bool cmlwe_encrypt_prepared(const cmlwe_enc_prep & prep, const int32_t * x, const digest seed_e[3], const digest & seed_m, cmlwe_ct & ct);
 // x: T x K integers with |x| <= 127. Returns false when the key's sample cap would be exceeded or the key's
 // dimension is below min_secure_d_lwe for its plane count.
 bool cmlwe_encrypt(cmlwe_key & key, const int32_t * x, int64_t t_tok, const digest & seed_a, const digest seed_e[3], const digest & seed_m, cmlwe_ct & ct);
@@ -381,30 +421,67 @@ struct joint_round {
 // Per-64-entry dealer streams of the crate's distributed decryption ("cmlwe_dist_qpt6_blk" / "cmlwe_dist_po2_blk").
 void joint_round_streams(const digest & mask_seed, uint64_t blk, field_stream & stq, field_stream & stp);
 
-// Parameters of the 3-party combine using Bernstein noise tail (fail <= 2^-64 per batch) and Cauchy-Schwarz / L1 bounds.
+// Bernstein log2 tail bound on Pr[|sum_i z_i| >= tau] for independent zero-mean z_i with total variance `variance`
+// and |z_i| <= max_abs: 1 - tau^2 / (2 * (variance + max_abs * tau / 3) * ln 2).
+double bernstein_tail_log2(double variance, double max_abs, double tau);
+// Parameters of the 3-party combine using Bernstein sub-Gaussian tail bounds (P < 2^-80, matching Dec5Plan),
+// selecting 5 planes at small L and 6 planes at L = 127 (both at d_LWE = 2560, >= 128-bit classical and quantum).
 cipher_params choose_params_3pc(int64_t k, int L, int x_max = 127, int e_max = 3);
 cipher_params choose_params_3pc_weight(const tern_weight & w, int x_max = 127, int e_max = 3, int64_t entries = 65536);
+
+struct weight_meta {
+    int64_t  k = 0, n = 0;
+    uint64_t col_l1_max = 0;
+    digest   w_digest{};
+};
+weight_meta compute_weight_meta(const tern_weight & w);
+digest signed_operand_digest(const int64_t * a, int64_t rows, int64_t cols, uint64_t abs_max);
+
+struct settled_ct {
+    bool     valid = false;
+    int64_t  t_tok = 0, k = 0, n = 0;
+    uint64_t q = 0;
+    digest   context{};
+    digest   a_digest{};
+    digest   w_digest{};
+    std::vector<int64_t> y_c; // settled centered Y_c in [-(Q-1)/2, (Q-1)/2], T x N
+};
+// Miner's integer quotient Z_wrap with B_c * W = Y_c + Q * Z_wrap, recovered via a rounded high-limb int8 GEMM.
+void lift_ciphertext_quotient(const cmlwe_ct & ct, int n_planes, const tern_weight & w,
+                              const std::vector<std::vector<uint8_t>> & y_planes, std::vector<int32_t> & z_wrap,
+                              uint64_t col_l1_max = 0);
+// O(K N) dual-prime (p61, M61) Freivalds settlement of B_c * W = Y_c + Q * Z_wrap with v2 Fiat-Shamir binding
+// (root, a_digest, w_digest). Issues a settled_ct token required before custodian decryption.
+[[nodiscard]] bool settle_ciphertext_gemm(const cmlwe_ct & ct, int n_planes, const tern_weight & w,
+                                          const std::vector<std::vector<uint8_t>> & y_planes, const int32_t * z_wrap,
+                                          const digest & root, settled_ct & out, const weight_meta * wm = nullptr);
 
 struct cmlwe_shares {
     std::array<std::vector<uint64_t>, 3> z; // custodian p's F_p61 share of X W_int, T x N
 };
-// 3-party combine: uses exact mod-Q offline hints U_p = S_p W when provided, else G_p W per plane.
+// Verify-before-decrypt combines consuming a settled_ct token (refuses unsettled or mismatched ciphertext/weight).
+[[nodiscard]] bool cmlwe_decrypt_3pc_settled(const cmlwe_key & key, const cmlwe_ct & ct, const tern_weight & w, const settled_ct & settled,
+                                             const digest & mask_seed, cmlwe_shares & sh, std::vector<int64_t> & z_client, cmlwe_dec_timing & tm,
+                                             const cmlwe_hints * hints = nullptr, const cmlwe_dec_prep * dprep = nullptr);
+[[nodiscard]] bool cmlwe_decrypt_settled(const cmlwe_key & key, const cmlwe_ct & ct, const tern_weight & w, const settled_ct & settled,
+                                         std::vector<int64_t> & z, cmlwe_dec_timing & tm, const cmlwe_hints * hints = nullptr,
+                                         const cmlwe_dec_prep * dprep = nullptr);
+// 3-party combine: uses exact mod-Q offline hints U_p = S_p W when provided, else 1-pass (A S_p mod Q) W mod Q.
 [[nodiscard]] bool cmlwe_decrypt_3pc(const cmlwe_key & key, const cmlwe_ct & ct, const tern_weight & w, const std::vector<std::vector<uint8_t>> & y,
                        const digest & mask_seed, cmlwe_shares & sh, std::vector<int64_t> & z_client, cmlwe_dec_timing & tm,
-                       const int8_t * w_i8 = nullptr, const cmlwe_hints * hints = nullptr);
+                       const int8_t * w_i8 = nullptr, const cmlwe_hints * hints = nullptr, const cmlwe_dec_prep * dprep = nullptr);
 // y: per plane, T x N residues of B W (miner output). z: T x N exact X W_int.
 void cmlwe_decrypt(const cmlwe_key & key, const cmlwe_ct & ct, const tern_weight & w, const std::vector<std::vector<uint8_t>> & y,
-                   std::vector<int64_t> & z, cmlwe_dec_timing & tm, const int8_t * w_i8 = nullptr, const cmlwe_hints * hints = nullptr);
+                   std::vector<int64_t> & z, cmlwe_dec_timing & tm, const int8_t * w_i8 = nullptr,
+                   const cmlwe_hints * hints = nullptr, const cmlwe_dec_prep * dprep = nullptr);
 
 // all of W as int8 (N x K), trit * q
 void tern_weight_decode_all(const tern_weight & w, std::vector<int8_t> & out);
 
-// Freivalds settlement of X = A W over the integers, modulo p61 and M61 (probes hashed from the claim)
+// Freivalds settlement of X = A W over the integers, modulo p61 and M61 (v2 Fiat-Shamir binding ctx, a_digest, w_digest)
 bool settle_integer_gemm(const int64_t * a, int64_t m, int64_t k, const tern_weight & w, const int64_t * x, int64_t a_abs_max, const digest & ctx);
 
-// Public ciphertext settlement v2 (verify before decrypt, zero secret cleartext):
-// lifts centered B_c = CRT(ct_b) and Y_c = CRT(y_planes) mod Q, checks ranges, binds (root, a_digest, w_digest),
-// and verifies B_c W = Y_c + Q Z mod p61 and mod M61 via dual-prime Freivalds.
+// Convenience wrapper: lifts Z_wrap via lift_ciphertext_quotient and settles via settle_ciphertext_gemm.
 bool settle_ct_lift(const std::vector<std::vector<uint8_t>> & ct_b, const std::vector<std::vector<uint8_t>> & y_planes,
                     int n_planes, int64_t t_tok, const tern_weight & w, const digest & root);
 

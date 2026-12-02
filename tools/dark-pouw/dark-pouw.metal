@@ -22,10 +22,11 @@ using namespace metal;
 #define DPW_AB   (DPW_R / DPW_SGC / 8)      // 8x8 accumulators per simdgroup row band
 #define DPW_LPT  (DPW_R * DPW_KC / DPW_NT)  // elements loaded per thread per chunk
 
-#define DPW_F_HASH    1
-#define DPW_F_RUNSUM  2
-#define DPW_F_Q       4
+#define DPW_F_HASH     1
+#define DPW_F_RUNSUM   2
+#define DPW_F_Q        4
 #define DPW_F_NOWEIGHT 8
+#define DPW_F_WONLY    16
 
 struct dpw_args {
     int   M, K, N, n_out;
@@ -199,6 +200,9 @@ kernel void dpw_mine(
     const bool runsum = (args.flags & DPW_F_RUNSUM) != 0;
     const bool has_q  = (args.flags & DPW_F_Q) != 0;
     const int  c_beg  = (args.flags & DPW_F_NOWEIGHT) != 0 ? DPW_R / DPW_KC : 0;
+    const int  c_end  = (args.flags & DPW_F_WONLY) != 0 ? DPW_R / DPW_KC : 2 * DPW_R / DPW_KC;
+    const int  rows_here = args.M - i * DPW_R < DPW_R ? args.M - i * DPW_R : DPW_R;
+    const uint n_sub  = (uint) (rows_here / DPW_SUB) * 8u;
 
     ushort csum[4][DPW_AB][2];
     for (int a = 0; a < 4; ++a) for (int b = 0; b < DPW_AB; ++b) { csum[a][b][0] = 0; csum[a][b][1] = 0; }
@@ -218,37 +222,51 @@ kernel void dpw_mine(
         device const uchar * wblk = wb + ((size_t) (j * DPW_R + lu) * kt + l) * 28;
         const int qv = has_q ? (int) wq[(size_t) (j * DPW_R + lu) * kt + l] : 1;
 
-        for (int c = c_beg; c < 2 * DPW_R / DPW_KC; ++c) {
+        for (int c = c_beg; c < c_end; ++c) {
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (c < DPW_R / DPW_KC) {
-                device const uchar * src = a1 + (size_t) (i * DPW_R + lu) * K + l * DPW_R + c * DPW_KC + ld;
-                for (int x4 = 0; x4 < DPW_LPT; x4 += 4) {
-                    const uchar4 v4 = *((device const uchar4 *) (src + x4));
-                    for (int x = 0; x < 4; ++x) sa[lu * DPW_KC + ld + x4 + x] = (half) dpw_center(v4[x], p);
+                if (lu < rows_here) {
+                    device const uchar * src = a1 + (size_t) (i * DPW_R + lu) * K + l * DPW_R + c * DPW_KC + ld;
+                    for (int x4 = 0; x4 < DPW_LPT; x4 += 4) {
+                        const uchar4 v4 = *((device const uchar4 *) (src + x4));
+                        for (int x = 0; x < 4; ++x) sa[lu * DPW_KC + ld + x4 + x] = (half) dpw_center(v4[x], p);
+                    }
+                } else {
+                    for (int x = 0; x < DPW_LPT; ++x) sa[lu * DPW_KC + ld + x] = (half) 0;
                 }
                 for (int x = 0; x < DPW_LPT; ++x) {
                     sb[(ld + x) * DPW_R + lu] = (half) (dpw_trit(wblk, c * DPW_KC + ld + x) * qv);
                 }
             } else {
                 const int cc = c - DPW_R / DPW_KC;
-                device const uchar * src = pl + (size_t) (i * DPW_R + lu) * K + l * DPW_R + cc * DPW_KC + ld;
                 device const uchar * fsrc = fr + (size_t) (cc * DPW_KC + fd) * N + j * DPW_R + fv;
-                for (int x4 = 0; x4 < DPW_LPT; x4 += 4) {
-                    const uchar4 v4 = *((device const uchar4 *) (src + x4));
-                    const uchar4 f4 = *((device const uchar4 *) (fsrc + x4));
-                    for (int x = 0; x < 4; ++x) {
-                        sa[lu * DPW_KC + ld + x4 + x] = (half) dpw_center(v4[x], p);
-                        sb[fd * DPW_R + fv + x4 + x] = (half) dpw_center(f4[x], p);
+                if (lu < rows_here) {
+                    device const uchar * src = pl + (size_t) (i * DPW_R + lu) * K + l * DPW_R + cc * DPW_KC + ld;
+                    for (int x4 = 0; x4 < DPW_LPT; x4 += 4) {
+                        const uchar4 v4 = *((device const uchar4 *) (src + x4));
+                        for (int x = 0; x < 4; ++x) sa[lu * DPW_KC + ld + x4 + x] = (half) dpw_center(v4[x], p);
                     }
+                } else {
+                    for (int x = 0; x < DPW_LPT; ++x) sa[lu * DPW_KC + ld + x] = (half) 0;
+                }
+                for (int x4 = 0; x4 < DPW_LPT; x4 += 4) {
+                    const uchar4 f4 = *((device const uchar4 *) (fsrc + x4));
+                    for (int x = 0; x < 4; ++x) sb[fd * DPW_R + fv + x4 + x] = (half) dpw_center(f4[x], p);
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (int kk = 0; kk < DPW_KC; kk += 8) {
-                simdgroup_half8x8 af[4];
-                simdgroup_half8x8 bf[DPW_AB];
-                for (int a = 0; a < 4; ++a) simdgroup_load(af[a], sa + (sg_r * 32 + a * 8) * DPW_KC + kk, DPW_KC);
-                for (int b = 0; b < DPW_AB; ++b) simdgroup_load(bf[b], sb + kk * DPW_R + sg_c * DPW_AB * 8 + b * 8, DPW_R);
-                for (int a = 0; a < 4; ++a) for (int b = 0; b < DPW_AB; ++b) simdgroup_multiply_accumulate(acc[a][b], af[a], bf[b], acc[a][b]);
+            if (sg_r * 32 < rows_here) {
+                for (int kk = 0; kk < DPW_KC; kk += 8) {
+                    simdgroup_half8x8 bf[DPW_AB];
+                    for (int b = 0; b < DPW_AB; ++b) simdgroup_load(bf[b], sb + kk * DPW_R + sg_c * DPW_AB * 8 + b * 8, DPW_R);
+                    for (int a = 0; a < 4; ++a) {
+                        if (sg_r * 32 + a * 8 < rows_here) {
+                            simdgroup_half8x8 af;
+                            simdgroup_load(af, sa + (sg_r * 32 + a * 8) * DPW_KC + kk, DPW_KC);
+                            for (int b = 0; b < DPW_AB; ++b) simdgroup_multiply_accumulate(acc[a][b], af, bf[b], acc[a][b]);
+                        }
+                    }
+                }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -257,7 +275,7 @@ kernel void dpw_mine(
         for (int a = 0; a < 4; ++a) {
             for (int b = 0; b < DPW_AB; ++b) {
                 simdgroup_store(acc[a][b], scr, 8);
-                simdgroup_barrier(mem_flags::mem_threadgroup);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
                 for (int e = 0; e < 2; ++e) {
                     const int idx = lane * 2 + e;
                     int m = ((int) scr[idx]) % (int) p;
@@ -269,12 +287,12 @@ kernel void dpw_mine(
                     const int v = sg_c * DPW_AB * 8 + b * 8 + idx % 8;
                     tile[u * DPW_R + v] = (uchar) (runsum ? s : (uint) m);
                 }
-                simdgroup_barrier(mem_flags::mem_threadgroup);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        if (hash && tid < 64) {
+        if (hash && tid < n_sub) {
             const uint su = tid / 8, sv = tid % 8;
             const ulong meta0 = (ulong) (uint) args.t | ((ulong) (uint) i << 16) | ((ulong) (uint) l << 32) | ((ulong) (uint) j << 48);
             const ulong z = dpw_ticket(mid, tile, meta0, su, sv);
@@ -302,7 +320,7 @@ kernel void dpw_mine(
     threadgroup uint  * rl = (threadgroup uint  *) (rb + 64);
     threadgroup uint  * rw = rl + 64;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid < 64) {
+    if (tid < n_sub) {
         rb[tid] = best;
         rl[tid] = best_l;
         rw[tid] = winners;
@@ -314,7 +332,7 @@ kernel void dpw_mine(
         o.winners = 0;
         o.l = 0;
         o.s = 0;
-        for (uint s = 0; s < 64; ++s) {
+        for (uint s = 0; s < n_sub; ++s) {
             o.winners += rw[s];
             if (rb[s] < o.best || (rb[s] == o.best && rl[s] < o.l)) {
                 o.best = rb[s];
@@ -322,7 +340,7 @@ kernel void dpw_mine(
                 o.s = s;
             }
         }
-        o.subtiles = hash ? (uint) (64 * kt) : 0;
+        o.subtiles = hash ? (uint) (n_sub * (uint) kt) : 0;
         o.pad0 = 0;
         o.pad1 = 0;
         bout[tg.y * (N / DPW_R) + tg.x] = o;
