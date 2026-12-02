@@ -44,6 +44,7 @@ struct gpu_ctx {
     id<MTLComputePipelineState> pso_lift;
     id<MTLComputePipelineState> pso_settle;
     int nt = 0;
+    int dev_index = 0;
     std::string desc;
 };
 
@@ -80,6 +81,38 @@ static id<MTLComputePipelineState> build_pso(id<MTLDevice> dev, int nt, std::str
     return pso;
 }
 
+std::vector<gpu_device_info> gpu_list_devices(std::string & err) {
+    @autoreleasepool {
+        std::vector<gpu_device_info> out;
+        NSArray<id<MTLDevice>> * devs = MTLCopyAllDevices();
+        if (!devs || devs.count == 0) {
+            id<MTLDevice> def = MTLCreateSystemDefaultDevice();
+            if (def) {
+                devs = @[def];
+            }
+        }
+        if (!devs || devs.count == 0) {
+            err = "no Metal device";
+            return out;
+        }
+        for (NSUInteger i = 0; i < devs.count; ++i) {
+            id<MTLDevice> d = devs[i];
+            gpu_device_info info;
+            info.index = (int) i;
+            info.name = [[d name] UTF8String];
+            info.vendor = "Apple";
+            info.type = d.hasUnifiedMemory ? "INTEGRATED" : "DISCRETE";
+            info.vram_mb = (uint64_t) (d.recommendedMaxWorkingSetSize / (1024ULL * 1024ULL));
+            info.shader_int64 = true;
+            info.shader_dot4 = true;
+            info.supported = true;
+            info.note = "Metal";
+            out.push_back(std::move(info));
+        }
+        return out;
+    }
+}
+
 gpu_ctx * gpu_init(std::string & err) {
     @autoreleasepool {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
@@ -112,6 +145,8 @@ gpu_ctx * gpu_init(std::string & err) {
 void gpu_free(gpu_ctx * ctx) { delete ctx; }
 
 std::string gpu_desc(const gpu_ctx * ctx) { return ctx ? ctx->desc : "none"; }
+
+int gpu_device_index(const gpu_ctx * ctx) { return ctx ? ctx->dev_index : -1; }
 
 int gpu_row_multiple(const gpu_ctx *) { return SUB; }
 
@@ -428,6 +463,44 @@ bool gpu_weight_probe_products(gpu_ctx * ctx, gpu_weight * gw, int nprobe, const
                 }
             }
         }
+        return true;
+    }
+}
+
+bool gpu_int8_gemm(gpu_ctx * ctx, gpu_weight * gw, const int8_t * a, int64_t rows,
+                   std::vector<int32_t> & out, double * gpu_ms, std::string & err) {
+    @autoreleasepool {
+        if (!ctx || !gw || !ctx->pso_lift || !a || rows <= 0) {
+            err = "bad Metal int8 gemm args";
+            return false;
+        }
+        const int64_t k = gw->k, n = gw->n, kt = k / R;
+        const MTLResourceOptions sh = MTLResourceStorageModeShared;
+        id<MTLDevice> dev = ctx->dev;
+        id<MTLBuffer> b_in = [dev newBufferWithBytes:a length:(size_t) rows * (size_t) k options:sh];
+        id<MTLBuffer> b_out = [dev newBufferWithLength:(size_t) rows * (size_t) n * sizeof(int32_t) options:sh];
+        gpu_lift_args la = {(uint32_t) rows, (uint32_t) k, (uint32_t) n, (uint32_t) kt, gw->has_q ? 1u : 0u, 0, 0, 0};
+
+        id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:ctx->pso_lift];
+        [enc setBytes:&la length:sizeof(la) atIndex:0];
+        [enc setBuffer:b_in offset:0 atIndex:1];
+        [enc setBuffer:gw->blocks offset:0 atIndex:2];
+        [enc setBuffer:gw->q offset:0 atIndex:3];
+        [enc setBuffer:b_out offset:0 atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger) ((n + R - 1) / R), (NSUInteger) ((rows + 15) / 16), 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            err = std::string("Metal int8 gemm failed: ") + (cb.error ? [[cb.error description] UTF8String] : "?");
+            return false;
+        }
+        if (gpu_ms) *gpu_ms = (cb.GPUEndTime - cb.GPUStartTime) * 1e3;
+        out.resize((size_t) rows * (size_t) n);
+        memcpy(out.data(), b_out.contents, out.size() * sizeof(int32_t));
         return true;
     }
 }

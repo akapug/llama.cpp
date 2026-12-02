@@ -43,7 +43,7 @@ Both `tools/dark-pouw/dark-pouw.metal` (Apple Silicon Metal) and `tools/dark-pou
 - For `L > 1` (default `L = 127`, or `L = 16` for 5-plane `everyday_80`): `W_int = trit * q` with `q = round(L * d / max_row(|d|))` (`|W_int| <= L`) and per-row factor `max_row(|d|) / L` applied after decryption.
 - For `L = 1` (pure ternary, 4-plane `everyday_80`): `q in {-1, +1}` carries each group's sign while `row_scale[r] = mean_b(|d_{r,b}|)` uses the row-mean magnitude across all `K / 128` groups.
 
-For the 3-party rotating-dealer combine (`joint_round`, exact whenever `|E W| < Delta / 4` and `|X W_int| <= m_bias`), `choose_params_3pc` and `choose_params_3pc_weight` bound `Pr[|(E W)_{t,j}| >= Delta / 4]` and `Pr[|(X W_int)_{t,j}| > m_bias]` via Bernstein sub-Gaussian tails (`<= 2^-80` per entry / `<= 2^-64` union over `2^16` entries for `standard_128`; `<= 2^-52` per entry / `<= 2^-36` union for `everyday_80`):
+For the 3-party rotating-dealer combine (`joint_round`, exact whenever `|E W| < Delta / 4` and `|X W_int| <= m_bias`), `choose_params_3pc` and `choose_params_3pc_weight` apply Bernstein sub-Gaussian tails **strictly to the i.i.d. zero-mean LWE noise `E W`** (`<= 2^-80` per entry / `<= 2^-64` union over `entries` for `standard_128`; `<= 2^-52` per entry / `<= 2^-36` union for `everyday_80`), and size `m_bias` **deterministically** from exact weight norms (`||W_j||_2`, `||W_j||_1`) via Cauchy-Schwarz (`|X_t . W_j| <= ||X_t||_2 * ||W_j||_2`) and Holder (`|X_t . W_j| <= ||X_t||_inf * ||W_j||_1`):
 
 | `K` | `standard_128` `L = 12` | `standard_128` `L = 127` | `everyday_80` `L = 1` | `everyday_80` `L = 16` | `everyday_80` `L = 127` |
 |---:|---:|---:|---:|---:|---:|
@@ -51,16 +51,16 @@ For the 3-party rotating-dealer combine (`joint_round`, exact whenever `|E W| < 
 | `6144` | 5 planes (`D = 2560`) | 6 planes (`D = 2560`) | **4 planes (`D = 1216`)** | **5 planes (`D = 1472`)** | 6 planes (`D = 1792`) |
 | `17408` | 5 planes (`D = 2560`) | 6 planes (`D = 2560`) | **5 planes (`D = 1472`)** | **5 planes (`D = 1472`)** | 6 planes (`D = 1792`) |
 
-**Message-window note (`Q_4` vs `Q_5` and deep-layer activation correlation):** Because `Q_need ~ 4 * Delta * |X W_int|` scales as `O(L^2)`, with `|X| <= 127` and 3-custodian ternary noise (`Var = 0.75`), `L = 16` requires `Q_need ~ 2^34.5 > Q_4 = 2^31.65`, so `L = 16` cleanly selects **5 planes (`Q_5 ~ 2^39.49`, `-17%` GPU planes, `1.85%` mean `rel_err` across all 64 layers)**. For `L = 1` (pure ternary), `K <= 6144` (`337 / 401 = 84%` of Bonsai-27B tensors) fits cleanly in **4 planes (`Q_4 ~ 2^31.65`, `D = 1216`, `-33%` GPU planes)**, while `K = 17408` (`blk.*.ffn_down`) automatically steps to **5 planes (`Q_5`, `D = 1472`)** via a correlated-activation `L_1` floor in `choose_params_3pc_bounds` (`0.16 * l1_m` on real weight norms, `0.105 * l1_m` worst-case) because trained deep-layer activations (observed on `blk.59.ffn_down.weight`) exceed `Q_4`'s `205,599` random-`X` Bernstein window.
+**Deterministic activation-norm enforcement (`cmlwe_row_admissible`):** `cmlwe_encrypt` and `cmlwe_encrypt_prepared` enforce `min(||X_t||_inf * col_l1_max, ||X_t||_2 * col_l2_max) <= m_bias` deterministically on every row before encryption (refusing any aligned or adversarial activation that could silently wrap `joint_round`), and `libdark-pouw-hook` scales dense rows into the Cauchy-Schwarz ball `||X_t||_2 <= x_l2_max` during row quantization.
 
-## 5. Dark inference hook: compact mod-`Q` hints and verify-before-decrypt
+## 5. Dark inference hook: per-weight keys, GPU hints, sealed nonlin shares, and verify-before-decrypt
 
 `libdark-pouw-hook` intercepts every routed `PTQ1_0` projection (all 64 layers' attention/SSM/FFN linears plus `output.weight`, `401` tensors total; `blk.64` MTP draft layer is `Q4_0` and runs stock) and executes:
 
-1. **Row quantization:** Per-row symmetric `int8` quantization of `X` (`T x K`).
-2. **Single-pass mod-`Q` Compact-MLWE encryption (`populate_g = false`):** Computes `(A S_p) mod Q` once (`3 T d K` integer MACs via 16-bit limbs of `A` and SIMD `gemm_i8_tn`), forms `B_q = sum_p (A S_p + Delta m_p + E_p) mod Q`, and reduces `B_q % p_t` per plane without materializing unused `G` blocks.
-3. **Offline mod-`Q` compact `int16` custodian hints `U_p = S_p W`:**
-   - Losslessly packs `U_p` as `int16_t` (`N x d`) plus sparse `(idx, int32_t)` outliers, read via 8x-fused DRAM kernel `dot_i16_2limb_batch` (loading each `u16` hint row once across both 24-bit limbs and up to 4 tokens, zero `__divti3`).
+1. **Row quantization with deterministic Cauchy-Schwarz guard:** Per-row symmetric `int8` quantization of `X` (`T x K`), scaling dense rows if needed so `cmlwe_row_admissible` holds deterministically for every row.
+2. **Per-weight Compact-MLWE keys + single-pass mod-`Q` encryption:** Each `weight_entry` owns its own independent `cmlwe_key` stored as 2-bit packed ternary `st_packed` (`4` trits/byte, `8x` smaller than uncompressed `s + st`), giving every tensor its own full `65,536`-row sample budget (`~337x` longer lifetime before any single tensor rotates, and rotation affects only 1 tensor). Encryption computes `(A S_p) mod Q` once via centered 7-bit limbs of `A` and SIMD `gemm_i8_tn`, forms `B_q = sum_p (A S_p + E_p) + Delta * X mod Q`, and reduces `B_q % p_t` per plane.
+3. **GPU-native offline mod-`Q` compact `int16` custodian hints `U_p = S_p W`:**
+   - Computed directly on VRAM-resident `gpu_weight` via `gpu_int8_gemm` (`dpw_lift.comp` on Vulkan, `dpw_lift` on Metal) in `<= 64 MiB` `d_chunk` slabs, streaming directly into `int16_t` (`N x d`) plus sparse `(uint32_t idx, int32_t val)` outliers (`GGML_ASSERT(len <= UINT32_MAX)`), verified bit-exact against CPU `cmlwe_precompute_hints` on the first weight, and read via 8x-fused DRAM kernel `dot_i16_2limb_batch`.
    - Across all `401 / 401` routed `Ternary-Bonsai-2.5-27B` tensors (`4,147,712` output columns total), compact `int16` hints require:
      - `standard_128` (`D = 2560`, 6 planes): `19.78 GiB/custodian` (`59.3 GiB` across 3 in-process custodians; default `DPW_HINT_MB=16384` caches `118 / 401` priority weights = `100%` of `ffn_down`, `ssm_out`, and `output.weight`).
      - `everyday_80` `L = 127` (`D = 1792`, 6 planes): `13.84 GiB/custodian` (`41.5 GiB` all-3).
@@ -69,10 +69,17 @@ For the 3-party rotating-dealer combine (`joint_round`, exact whenever `|E W| < 
 4. **Cached commitment, overlapped batched mining, and GPU whole denoise:** `job::commit_cached(we.w_reg_tree)` takes `0.8-1.3 ms/call` on i9-12900 and `1.8-2.7 ms/call` on M2 Max; all planes are mined and denoised in two overlapped GPU batches.
 5. **Pre-decrypt verification (hard-aborting before custodian decryption on any failure):**
    - **Registered tile proof (`DPW_VERIFY_TILES=1`, default `1`, every call):** `1.02-1.30 ms/call` (down from `5.09 ms/call`).
-   - **Public ciphertext-domain settlement (`DPW_SETTLE=1`, default `1`):** GPU `dpw_lift` + GPU `dpw_settle_probe` + `__divti3`-free `settle_ciphertext_gemm`, taking `14.14 ms/call` (`standard_128`, 3 probes `p61 x M61`) and `9.01-9.53 ms/call` (`everyday_80`, 2 probes `p61` alone).
-6. **Custodian mod-`Q` partial decryption and `__divti3`-free 3PC rounding:** `hint_partial_mod_q_party` + `joint_round::round_entry`.
+   - **Public ciphertext-domain settlement (`DPW_SETTLE=1`, default `1`):** GPU `dpw_lift` + GPU `dpw_settle_probe` + `__divti3`-free `settle_ciphertext_gemm`, taking `14.14 ms/call` (`standard_128`, 3 probes `p61 x M61`) and `9.01-9.53 ms/call` (`everyday_80`, 2 probes `p61` alone when `2 * total_bound < p61`, automatically activating dual-prime `M61` when `2 * total_bound >= p61`, e.g. at `Q_6, K = 17408, L = 127`).
+6. **Custodian mod-`Q` partial decryption, `__divti3`-free 3PC rounding, and sealed `DPW_NONLIN=1` routing:** `hint_partial_mod_q_all` + `joint_round::round_entry`. Under `DPW_NONLIN=1`, linear projections feeding `SILU`/`SWIGLU`/`RMS_NORM`/`SOFT_MAX` keep the 3 custodians' `F_p61` shares sealed (`z_client = nullptr`), scale each custodian's share independently via `dnl_scale_int_shares`, and transmit custodian-isolated `DNL2` frames directly to `dark_custodiand` without reconstructing cleartext `Z`, `amax`, or softmax row-max at the client.
 
-Environment knobs: `DPW_SECURITY` (`128` default, or `80` opt-in), `DPW_LAYERS`, `DPW_HEAD`, `DPW_L`, `DPW_D_LWE`, `DPW_VERIFY_TILES` (default `1`), `DPW_SETTLE` (default `1`), `DPW_HINT_MB` (default `16384`), `DPW_CHECK`, `DPW_GPU`, `DPW_STATS`, `DPW_SEED`, `DPW_PAD`, `DPW_COMBINE`, `DPW_DENOISE`, `DPW_CACHE_W8`, `DPW_VK_DEVICE`.
+Environment knobs: `DPW_SECURITY` (`128` default, or `80` opt-in), `DPW_LAYERS`, `DPW_HEAD`, `DPW_L`, `DPW_D_LWE`, `DPW_VERIFY_TILES` (default `1`), `DPW_SETTLE` (default `1`), `DPW_HINT_MB` (default `16384`), `DPW_CHECK`, `DPW_GPU`, `DPW_STATS`, `DPW_SEED`, `DPW_PAD`, `DPW_COMBINE`, `DPW_DENOISE`, `DPW_NONLIN`, `DPW_NONLIN_BIN`, `DPW_VK_DEVICE`.
+
+### Multi-GPU discovery & zero-download `--synthetic` benchmark
+
+`llama-dark-pouw-bench` supports multi-vendor GPU enumeration and zero-download synthetic benchmarking:
+
+- `llama-dark-pouw-bench --list-gpus`: lists every physical GPU index, type (`DISCRETE`/`INTEGRATED`/`CPU`), vendor, VRAM MB, `shaderInt64`, and `shaderIntegerDotProduct`. Vulkan auto-selection refuses `CPU`/`llvmpipe` devices unless explicitly forced via `DPW_VK_DEVICE=<idx>`, and matches stock `ggml` Vulkan to the same device index.
+- `llama-dark-pouw-bench --synthetic [5120x17408,17408x5120,5120x34816] --security 80 -T 16,64,512,2048 --no-cpu -o out.json`: generates deterministic, structurally admissible (`block_admissible == true`) `PTQ1_0` blocks directly in RAM in `< 20 ms` total with zero GGUF download.
 
 ## 6. What each party learns
 

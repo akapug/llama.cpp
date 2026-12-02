@@ -33,28 +33,80 @@ struct loaded_weight {
     tern_weight w;
 };
 
+// Fast deterministic PTQ1_0 synthetic weight generator (< 0.2 s for all Bonsai-27B MLP shapes, zero float buffer bloat).
+// Generates structurally-admissible (block_admissible == true) dense ternary blocks with realistic FP16 group scales.
 static bool make_synthetic_ptq1_0(const std::string & spec, loaded_weight & out) {
     long long k = 0, n = 0;
     if (sscanf(spec.c_str(), "%lldx%lld", &k, &n) != 2 || k <= 0 || n <= 0 || k % R != 0 || n % R != 0) {
         fprintf(stderr, "bad synthetic shape %s (want KxN multiples of %d)\n", spec.c_str(), R);
         return false;
     }
+    const double t0 = now_ms();
     out.name = "synthetic:" + spec;
-    std::vector<float> wf((size_t) n * (size_t) k);
-    std::mt19937_64 rng(0x5A1700ULL ^ (uint64_t) k ^ ((uint64_t) n << 16));
-    for (int64_t r = 0; r < n; ++r) {
-        for (int64_t b = 0; b < k / R; ++b) {
-            const float sc = 0.4f + (float) (rng() % 100) / 150.0f;
-            for (int e = 0; e < R; ++e) {
-                wf[(size_t) r * (size_t) k + (size_t) b * R + e] = (float) ((int) (rng() % 3) - 1) * sc;
-            }
-        }
+    const int64_t nb = k / R;
+    out.data.resize((size_t) n * (size_t) nb * PTQ1_BLOCK_BYTES);
+
+    // Exact PTQ1_0 codeword tables (match ggml quantize_row_ptq1_0_ref): 243 5-trit tuples and 81 4-trit tuples.
+    uint8_t code5[243], code4[81];
+    for (int i = 0; i < 243; ++i) code5[i] = (uint8_t) ((i * 256 + 242) / 243);
+    for (int i = 0; i < 81; ++i) code4[i] = (uint8_t) ((i * 256 + 80) / 81);
+    ggml_fp16_t scales[128];
+    for (int i = 0; i < 128; ++i) {
+        const float sc = 0.40f + (float) i * (0.65f / 127.0f);
+        scales[i] = ggml_fp32_to_fp16(sc);
     }
-    out.data.resize((size_t) n * (size_t) (k / R) * PTQ1_BLOCK_BYTES);
-    ggml_quantize_chunk(GGML_TYPE_PTQ1_0, wf.data(), out.data.data(), 0, n, k, nullptr);
+
+    const uint64_t base_seed = 0x5A17009E3779B97FULL ^ (uint64_t) k ^ ((uint64_t) n << 17);
+    parallel_for(n, [&](int64_t r) {
+        uint64_t st = base_seed ^ ((uint64_t) (r + 1) * 0xBF58476D1CE4E5B9ULL);
+        auto next64 = [&]() -> uint64_t {
+            st += 0x9E3779B97F4A7C15ULL;
+            uint64_t z = st;
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+            return z ^ (z >> 31);
+        };
+        uint8_t * row_dst = out.data.data() + (size_t) r * (size_t) nb * PTQ1_BLOCK_BYTES;
+        for (int64_t b = 0; b < nb; ++b) {
+            uint8_t * blk = row_dst + (size_t) b * PTQ1_BLOCK_BYTES;
+            for (int i = 0; i < 24; i += 4) {
+                const uint64_t u = next64();
+                blk[i + 0] = code5[(uint32_t) (u & 0xFFFFu) % 243u];
+                blk[i + 1] = code5[(uint32_t) ((u >> 16) & 0xFFFFu) % 243u];
+                blk[i + 2] = code5[(uint32_t) ((u >> 32) & 0xFFFFu) % 243u];
+                blk[i + 3] = code5[(uint32_t) ((u >> 48) & 0xFFFFu) % 243u];
+            }
+            const uint64_t u = next64();
+            blk[24] = code4[(uint32_t) (u & 0xFFFFu) % 81u];
+            blk[25] = code4[(uint32_t) ((u >> 16) & 0xFFFFu) % 81u];
+            const ggml_fp16_t d = scales[(u >> 32) & 127u];
+            memcpy(blk + 26, &d, 2);
+        }
+    });
+
     out.w.k = k;
     out.w.n = n;
     out.w.blocks = out.data.data();
+
+    // Verify structural admissibility (block_admissible == true) on sampled 128 x 128 blocks.
+    std::vector<uint8_t> blk_mod((size_t) R * R);
+    int8_t tr[R];
+    for (int sample = 0; sample < 2; ++sample) {
+        const int64_t bj = sample == 0 ? 0 : (n / R - 1);
+        const int64_t bl = sample == 0 ? 0 : (nb - 1);
+        for (int c = 0; c < R; ++c) {
+            ptq1_0_decode_trits(out.w.blocks + (size_t) ((bj * R + c) * nb + bl) * PTQ1_BLOCK_BYTES, tr);
+            for (int e = 0; e < R; ++e) {
+                blk_mod[(size_t) e * R + c] = mod_p(tr[e], PRIMES[0]);
+            }
+        }
+        if (!block_admissible(blk_mod.data(), R, PRIMES[0])) {
+            fprintf(stderr, "synthetic weight %s failed block_admissible check!\n", spec.c_str());
+            return false;
+        }
+    }
+    printf("generated synthetic PTQ1_0 %s (%.1f MB, block_admissible=true) in %.1f ms\n",
+           spec.c_str(), (double) out.data.size() / (1024.0 * 1024.0), now_ms() - t0);
     return true;
 }
 
@@ -156,12 +208,27 @@ int main(int argc, char ** argv) {
     std::vector<std::string> names = {"blk.0.ffn_gate.weight", "blk.0.ffn_down.weight"};
     std::vector<int64_t> Ts = {16, 64, 512, 2048};
     int L = 127, threads = 0, planes_measured = 1, reps = 3, sec_bits = 128;
-    bool cpu = true, gpu = true, cpu_nohash = true;
+    bool cpu = true, gpu = true, cpu_nohash = true, list_gpus = false;
     int64_t pad = SUB; // job rows = T rounded up to pad (16: sub-tile edge; 128: full row tile)
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
-        auto next = [&] { return argv[++i]; };
+        auto next = [&] {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "missing value after %s\n", a.c_str());
+                exit(2);
+            }
+            return argv[++i];
+        };
         if (a == "-m") model = next();
+        else if (a == "--list-gpus") list_gpus = true;
+        else if (a == "--synthetic") {
+            model = "synthetic";
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                names = parse_names(argv[++i]);
+            } else {
+                names = {"5120x17408", "17408x5120", "5120x34816"};
+            }
+        }
         else if (a == "--tensors") names = parse_names(next());
         else if (a == "-T") Ts = parse_list(next());
         else if (a == "-L") L = atoi(next());
@@ -176,9 +243,30 @@ int main(int argc, char ** argv) {
         else if (a == "-o") out_json = next();
         else { fprintf(stderr, "unknown arg %s\n", a.c_str()); return 2; }
     }
+    if (list_gpus) {
+#ifdef DPW_HAVE_GPU
+        std::string err;
+        const auto devs = gpu_list_devices(err);
+        if (devs.empty()) {
+            printf("no GPU devices found (%s)\n", err.empty() ? "none" : err.c_str());
+            return 1;
+        }
+        printf("IDX  TYPE        VENDOR    VRAM_MB  INT64  DOT4   SUPPORTED  NAME\n");
+        for (const auto & d : devs) {
+            printf("%3d  %-10s  %-8s  %7llu  %-5s  %-5s  %-9s  %s (%s)\n",
+                   d.index, d.type.c_str(), d.vendor.c_str(), (unsigned long long) d.vram_mb,
+                   d.shader_int64 ? "yes" : "no", d.shader_dot4 ? "yes" : "no",
+                   d.supported ? "yes" : "no", d.name.c_str(), d.note.c_str());
+        }
+        return 0;
+#else
+        printf("built without a GPU backend\n");
+        return 0;
+#endif
+    }
     const security_level sec = sec_bits == 80 ? security_level::everyday_80 : security_level::standard_128;
     if (model.empty()) {
-        fprintf(stderr, "usage: %s -m model.gguf [--tensors a,b] [-T 16,64] [-L 127] [-t threads] [--planes n] [--pad 16|128] [--no-cpu] [--no-gpu] [-o out.json]\n", argv[0]);
+        fprintf(stderr, "usage: %s (-m model.gguf | --synthetic [K1xN1,...]) [--list-gpus] [--tensors a,b] [-T 16,64,512,2048] [-L 127] [--security 128|80] [-t threads] [--planes n] [--pad 16|128] [--no-cpu] [--no-gpu] [-o out.json]\n", argv[0]);
         return 2;
     }
     if (threads > 0) set_threads(threads);
@@ -189,7 +277,14 @@ int main(int argc, char ** argv) {
 #if defined(DPW_HAVE_METAL)
     ggml_backend_t be_gpu = gpu ? ggml_backend_metal_init() : nullptr;
 #elif defined(DPW_HAVE_VULKAN)
-    ggml_backend_t be_gpu = gpu ? ggml_backend_vk_init(0) : nullptr; // stock ggml GPU backend for the bare GEMM column
+    ggml_backend_t be_gpu = nullptr;
+    if (gpu && g) {
+        const int vk_idx = gpu_device_index(g);
+        const int vk_cnt = ggml_backend_vk_get_device_count();
+        if (vk_idx >= 0 && vk_idx < vk_cnt) {
+            be_gpu = ggml_backend_vk_init(vk_idx);
+        }
+    }
 #else
     ggml_backend_t be_gpu = nullptr;
 #endif
@@ -199,10 +294,20 @@ int main(int argc, char ** argv) {
 #endif
     ggml_backend_t be_cpu = ggml_backend_cpu_init();
     ggml_backend_cpu_set_n_threads(be_cpu, n_threads());
-    printf("threads %d; dark-pouw gpu: %s\n", n_threads(), g ? "available" : ("unavailable (" + gpu_err + ")").c_str());
+#ifdef DPW_HAVE_GPU
+    const std::string gpu_label = g ? gpu_desc(g) : ("unavailable (" + gpu_err + ")");
+#else
+    const std::string gpu_label = "unavailable (" + gpu_err + ")";
+#endif
+    printf("threads %d; security %s (%d-bit); dark-pouw gpu: %s\n", n_threads(),
+           sec == security_level::everyday_80 ? "everyday_80" : "standard_128", (int) sec,
+           gpu_label.c_str());
 
     std::ostringstream js;
-    js << "{\n  \"tool\": \"llama-dark-pouw-bench\",\n  \"threads\": " << n_threads() << ",\n  \"L\": " << L << ",\n";
+    js << "{\n  \"tool\": \"llama-dark-pouw-bench\",\n  \"threads\": " << n_threads()
+       << ",\n  \"security_level\": \"" << (sec == security_level::everyday_80 ? "everyday_80" : "standard_128")
+       << "\",\n  \"security_bits\": " << (int) sec
+       << ",\n  \"L\": " << L << ",\n";
 #ifdef DPW_HAVE_GPU
     js << "  \"gpu\": \"" << (g ? gpu_desc(g) : "unavailable: " + gpu_err) << "\",\n";
 #else

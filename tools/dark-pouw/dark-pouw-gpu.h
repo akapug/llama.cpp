@@ -12,10 +12,25 @@ namespace dpw {
 struct gpu_ctx;
 struct gpu_weight;
 
+struct gpu_device_info {
+    int index = 0;
+    std::string name;
+    std::string vendor;
+    std::string type; // DISCRETE, INTEGRATED, VIRTUAL, CPU, OTHER
+    uint64_t vram_mb = 0;
+    bool shader_int64 = false;
+    bool shader_dot4 = false;
+    bool supported = false;
+    std::string note;
+};
+
+std::vector<gpu_device_info> gpu_list_devices(std::string & err);
+
 // nullptr when the GPU or the kernel is not available; err says why
 gpu_ctx * gpu_init(std::string & err);
 void gpu_free(gpu_ctx * ctx);
 std::string gpu_desc(const gpu_ctx * ctx);
+int gpu_device_index(const gpu_ctx * ctx);
 // Job row counts the kernel accepts are multiples of this: R for the Metal kernel (full row tiles only), SUB for the
 // Vulkan kernel (short last row tile, TM = 16 / 32 / 64 variants).
 int gpu_row_multiple(const gpu_ctx * ctx);
@@ -79,5 +94,9 @@ bool gpu_mine_batch_end(gpu_ctx * ctx, gpu_batch_out & out, std::string & err);
 bool gpu_weight_probe_products(gpu_ctx * ctx, gpu_weight * gw, int nprobe, const uint64_t * vp, const uint64_t * vm,
                                std::vector<uint64_t> & wv_p, std::vector<uint64_t> & wv_m,
                                double * gpu_ms, std::string & err);
+
+// Exact int8 x PTQ1_0 -> int32 GEMM on VRAM-resident weight: out[rows x N] = a[rows x K] * W^T.
+bool gpu_int8_gemm(gpu_ctx * ctx, gpu_weight * gw, const int8_t * a, int64_t rows,
+                   std::vector<int32_t> & out, double * gpu_ms, std::string & err);
 
 } // namespace dpw

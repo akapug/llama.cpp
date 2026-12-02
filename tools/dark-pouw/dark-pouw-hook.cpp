@@ -53,12 +53,21 @@ struct weight_entry {
     weight_meta wm;
     registered_weight w_reg;
     merkle w_reg_tree; // full Merkle tree over weight_leaves: serves both job::commit_cached and open_weight_block
+    cmlwe_key key;     // per-weight Compact-MLWE key (own 65,536-row budget, 2-bit packed st_packed)
     cmlwe_hints hints;
-    std::vector<int8_t> w_i8; // decoded W (N x K, trit * q) only when DPW_CACHE_W8=1
     double setup_ms = 0;
 #ifdef DPW_HAVE_GPU
     gpu_weight * gw = nullptr;
 #endif
+};
+
+struct sealed_tensor_entry {
+    int64_t rows = 0, cols = 0;
+    cmlwe_shares sh;             // 3 custodians' additive F_p61 shares (rows x cols)
+    std::vector<float> sx;       // public per-row input scale (empty when already fixed-point at frac_bits)
+    std::vector<float> sw;       // public per-col weight scale (empty when already fixed-point at frac_bits)
+    int frac_bits = 0;           // 0 for raw integer Z_int, DNL_OUT_FRAC for nonlin output shares
+    double pub_abs_bound = 64.0; // data-independent public envelope (never derived from cleartext Z/amax)
 };
 
 struct phase_sum {
@@ -91,20 +100,15 @@ struct state {
     bool head = true;
     int L = 127, d_lwe = 0, settle_every = 1, check_every = 0, target_bits = 20, pad = SUB;
     security_level sec = security_level::standard_128;
-    bool use_gpu = true, fixed_seed = false, combine_3pc = true, cache_w8 = false;
+    bool use_gpu = true, fixed_seed = false, combine_3pc = true;
     // nonlinear ops through the three custodians (DPW_NONLIN=1)
     bool nonlin = false;
-    // DPW_NONLIN_PROFILE=1: measurement only. The four ops are computed in cleartext here (no custodians) and their input
-    // ranges recorded, to size the custodians' windows; not a dark mode.
-    bool nonlin_profile = false;
-    double prof_abs_max[5][2] = {};   // per op: max |input 0| (x, gate, scores after the shift), max |input 1| (up)
-    uint64_t prof_hist[5][8] = {};    // per op: entries of |input 0| in [0,1), [1,2), [2,4), ..., [64, inf)
-    uint64_t prof_rms_ec_rows = 0;    // RMS_NORM rows where the eps term sets the scale exponent
     int nonlin_threads = 2, nonlin_check_every = 0;
     std::string nonlin_bin;
     dnl_client * dnl = nullptr;
     std::map<const ggml_tensor *, struct nl_rec> nl_recs;
-    uint64_t nl_calls[5] = {}, nl_checks[5] = {};
+    std::map<const void *, sealed_tensor_entry> sealed_shares;
+    uint64_t nl_calls[5] = {}, nl_checks[5] = {}, nl_sealed_routed = 0;
     double nl_err_max[5] = {}, nl_ref_abs_max[5] = {};
     std::vector<std::string> custodian_stats;
     denoise_path denoise = denoise_path::automatic;
@@ -112,9 +116,8 @@ struct state {
     std::string stats_path = "dark_pouw_stats.json";
 
     std::map<const void *, weight_entry> weights;
-    std::map<std::tuple<int64_t, int, uint64_t>, cmlwe_key> keys;
     int64_t rekeys = 0, hint_budget_mb = 16384;
-    size_t hints_bytes_used = 0, hints_nonprio_bytes = 0;
+    size_t hints_bytes_used = 0, hints_nonprio_bytes = 0, keys_bytes_used = 0;
     uint64_t hints_cached = 0;
     bool verify_tiles = true;
     uint64_t calls = 0, settles = 0, settle_fail = 0, tile_verifies = 0, tile_fail = 0, checks = 0, winners = 0;
@@ -132,6 +135,7 @@ struct state {
     bool gpu_ok = true;
     bool gpu_lift_checked = false;
     bool gpu_settle_checked = false;
+    bool gpu_hints_checked = false;
     std::set<int64_t> gpu_checked_m; // job row counts whose first plane was compared with the CPU miner
     std::set<int64_t> gpu_wonly_checked_m; // row counts whose first GPU denoise was compared with the CPU denoise
     double gpu_kernel_ms = 0;
@@ -226,6 +230,11 @@ weight_entry & get_weight(const ggml_tensor * w) {
     return e;
 }
 
+bool is_direct_nonlin_producer(const char * name) {
+    const std::string k = kind_of(name);
+    return k == "ffn_gate.weight" || k == "ffn_up.weight" || k == "ffn_gate_up.weight";
+}
+
 void compute(ggml_tensor * dst, const ggml_tensor * wt, const ggml_tensor * xt, void *) {
     std::lock_guard<std::mutex> lk(S->mu);
     const double t_all = now_ms();
@@ -240,7 +249,7 @@ void compute(ggml_tensor * dst, const ggml_tensor * wt, const ggml_tensor * xt, 
     const uint64_t call = S->calls++;
     phase_sum ms;
 
-    // 1. int8 rows
+    // 1. int8 rows with exact deterministic Cauchy-Schwarz norm guard (never silently wraps joint_round)
     double t0 = now_ms();
     std::vector<int32_t> xi((size_t) (T * K));
     std::vector<float> sx((size_t) T);
@@ -250,31 +259,41 @@ void compute(ggml_tensor * dst, const ggml_tensor * wt, const ggml_tensor * xt, 
         sx[t] = amax > 0.0f ? amax / 127.0f : 1.0f;
         const float inv = 1.0f / sx[t];
         for (int64_t q = 0; q < K; ++q) xi[t * K + q] = (int32_t) std::lround(x[t * K + q] * inv);
+        if (!cmlwe_row_admissible(cp, &xi[t * K], K) && cp.x_l2_max > 0.0) {
+            double l2sq_f = 0.0;
+            for (int64_t q = 0; q < K; ++q) l2sq_f += (double) x[t * K + q] * (double) x[t * K + q];
+            const float min_sx = (float) (std::sqrt(l2sq_f) / (cp.x_l2_max * 0.985));
+            sx[t] = std::max(sx[t], min_sx);
+            const float inv2 = 1.0f / sx[t];
+            for (int64_t q = 0; q < K; ++q) {
+                const int32_t v = (int32_t) std::trunc(x[t * K + q] * inv2);
+                xi[t * K + q] = std::clamp(v, -127, 127);
+            }
+        }
     }
     ms.quant = now_ms() - t0;
 
-    // 2. encryption under the custodians' key for (K, n_planes, delta)
+    // 2. encryption under this weight's own Compact-MLWE key (independent 65,536-row budget per tensor)
     t0 = now_ms();
-    const auto key_id = std::make_tuple(K, cp.n_planes, cp.delta);
-    cmlwe_key & key = S->keys[key_id];
+    cmlwe_key & key = we.key;
     if (key.k != K || key.rows_used + (uint64_t) T > CMLWE_SAMPLE_CAP) {
+        const size_t old_kb = key.bytes();
         if (key.k == K) S->rekeys++;
         const int d = S->d_lwe > 0 ? S->d_lwe : min_secure_d_lwe(cp.n_planes, S->sec);
         if (!cmlwe_keygen(key, K, d, cp, draw("cmlwe/keygen", call), S->sec)) {
-            GGML_ABORT("dark-pouw: refusing Compact-MLWE key for K=%lld: %s (DPW_D_LWE)", (long long) K, cmlwe_d_lwe_refusal(d, cp.n_planes, S->sec).c_str());
+            GGML_ABORT("dark-pouw: refusing Compact-MLWE key for %s (K=%lld): %s (DPW_D_LWE)", wt->name, (long long) K,
+                       cmlwe_d_lwe_refusal(d, cp.n_planes, S->sec).c_str());
         }
-    }
-    if (cp.m_bias > key.cp.m_bias) {
-        key.cp.m_bias = cp.m_bias;
+        S->keys_bytes_used = S->keys_bytes_used - old_kb + key.bytes();
     }
     const digest se[3] = {draw("cmlwe/seed_e0", call), draw("cmlwe/seed_e1", call), draw("cmlwe/seed_e2", call)};
     cmlwe_ct ct;
-    GGML_ASSERT(cmlwe_encrypt(key, xi.data(), T, draw("cmlwe/seed_a", call), se, draw("cmlwe/seed_m", call), ct, /*populate_g=*/false));
+    GGML_ASSERT(cmlwe_encrypt(key, xi.data(), T, draw("cmlwe/seed_a", call), se, ct));
     ms.enc = now_ms() - t0;
 
     double setup_in_call = 0;
     // Precompute compact (int16 + sparse int32) custodian hints U_p = S_p W once per (weight, key generation) within budget.
-    // High-leverage projections (K > d_LWE or N >= 65536, i.e. ffn_down, ssm_out, output.weight) get priority in full-model runs.
+    // Uses GPU int8 x PTQ1_0 kernel directly on VRAM-resident we.gw when available.
     if (we.hints.key_gen != key.gen && S->hint_budget_mb > 0) {
         const size_t approx_need = 3ull * (size_t) N * (size_t) key.d * sizeof(int16_t);
         const size_t old_b = we.hints.bytes();
@@ -288,7 +307,35 @@ void compute(ggml_tensor * dst, const ggml_tensor * wt, const ggml_tensor * xt, 
         const bool fits_tier = prio || (S->hints_nonprio_bytes - (old_b ? old_b : 0) + approx_need <= nonprio_cap);
         if (fits_total && fits_tier) {
             const double th = now_ms();
-            cmlwe_precompute_hints(key, w, we.hints, /*pack_i16=*/true);
+            hint_gemm_fn gpu_hint;
+            const hint_gemm_fn * gpu_hint_ptr = nullptr;
+#ifdef DPW_HAVE_GPU
+            if (S->g != nullptr && we.gw != nullptr) {
+                gpu_hint = [&](const int8_t * s_chunk, int64_t d_cnt, std::vector<int32_t> & out) -> bool {
+                    std::string herr;
+                    double gms = 0.0;
+                    if (!gpu_int8_gemm(S->g, we.gw, s_chunk, d_cnt, out, &gms, herr)) {
+                        fprintf(stderr, "dark-pouw: GPU hint precompute fallback (%s)\n", herr.c_str());
+                        return false;
+                    }
+                    S->gpu_kernel_ms += gms;
+                    return true;
+                };
+                gpu_hint_ptr = &gpu_hint;
+            }
+#endif
+            cmlwe_precompute_hints(key, w, we.hints, /*pack_i16=*/true, gpu_hint_ptr);
+#ifdef DPW_HAVE_GPU
+            if (gpu_hint_ptr && !S->gpu_hints_checked) {
+                cmlwe_hints cpu_ref;
+                cmlwe_precompute_hints(key, w, cpu_ref, /*pack_i16=*/true, nullptr);
+                if (cpu_ref.u16 != we.hints.u16 || cpu_ref.overflow != we.hints.overflow) {
+                    GGML_ABORT("dark-pouw: GPU hint precompute differs from CPU reference on %s", wt->name);
+                }
+                S->gpu_hints_checked = true;
+                fprintf(stderr, "dark-pouw: GPU hint precompute matches CPU reference (%s)\n", wt->name);
+            }
+#endif
             const size_t new_b = we.hints.bytes();
             S->hints_bytes_used = S->hints_bytes_used - old_b + new_b;
             if (!prio) {
@@ -303,22 +350,11 @@ void compute(ggml_tensor * dst, const ggml_tensor * wt, const ggml_tensor * xt, 
     }
     const cmlwe_hints * hp = (we.hints.key_gen == key.gen) ? &we.hints : nullptr;
 
-    // Zero per-call tern_weight_decode_all: GPU mines/denoises PTQ1_0 directly and CPU paths tile PTQ1_0 in L2.
-    const int8_t * w_i8_ptr = nullptr;
-    if (S->cache_w8) {
-        if (we.w_i8.empty()) {
-            t0 = now_ms();
-            tern_weight_decode_all(w, we.w_i8);
-            ms.quant += now_ms() - t0;
-        }
-        w_i8_ptr = we.w_i8.data();
-    }
-
     // 3. miner: commitment over the ciphertext planes and the weight planes, header
     t0 = now_ms();
     const int64_t M = (T + S->pad - 1) / S->pad * S->pad;
     job jb;
-    jb.m = M; jb.k = K; jb.n = N; jb.n_planes = cp.n_planes; jb.w = &w; jb.w_i8 = w_i8_ptr;
+    jb.m = M; jb.k = K; jb.n = N; jb.n_planes = cp.n_planes; jb.w = &w; jb.w_i8 = nullptr;
     jb.a.assign(cp.n_planes, std::vector<uint8_t>());
     for (int t = 0; t < cp.n_planes; ++t) {
         jb.a[t].assign((size_t) (M * K), 0);
@@ -601,14 +637,31 @@ void compute(ggml_tensor * dst, const ggml_tensor * wt, const ggml_tensor * xt, 
     // 6. custodians decrypt the active rows using offline mod-Q hints U_p = S_p W (after tile + ciphertext verification)
     std::vector<int64_t> z;
     cmlwe_dec_timing dt;
+    const bool seal_only = S->nonlin && S->combine_3pc && is_direct_nonlin_producer(wt->name);
     if (S->combine_3pc) {
         cmlwe_shares sh;
         const digest dmask = draw("cmlwe/dec-mask", call);
+        std::vector<int64_t> * z_ptr = seal_only ? nullptr : &z;
         const bool dec_ok = do_settle
-            ? cmlwe_decrypt_3pc_settled(key, ct, w, sct, dmask, sh, z, dt, hp)
-            : cmlwe_decrypt_3pc(key, ct, w, yp, dmask, sh, z, dt, w_i8_ptr, hp);
+            ? cmlwe_decrypt_3pc_settled(key, ct, w, sct, dmask, sh, z_ptr, dt, hp)
+            : cmlwe_decrypt_3pc(key, ct, w, yp, dmask, sh, z_ptr, dt, nullptr, hp);
         if (!dec_ok) {
             GGML_ABORT("dark-pouw: 3-party combine of %s (call %llu) failed or left the message window", wt->name, (unsigned long long) call);
+        }
+        if (S->nonlin) {
+            sealed_tensor_entry se_out;
+            se_out.rows = T;
+            se_out.cols = N;
+            se_out.sh = std::move(sh);
+            se_out.sx = sx;
+            se_out.sw = w.row_scale;
+            se_out.frac_bits = 0;
+            // Data-independent public envelope from sx, w.row_scale, and cp.m_bias (never reads Z).
+            float max_sx = 0.0f, max_sw = 0.0f;
+            for (float v : sx) max_sx = std::max(max_sx, v);
+            for (float v : w.row_scale) max_sw = std::max(max_sw, v);
+            se_out.pub_abs_bound = std::clamp((double) max_sx * (double) max_sw * (double) cp.m_bias, 1.0, 256.0);
+            S->sealed_shares[dst->data] = std::move(se_out);
         }
     } else {
         if (do_settle) {
@@ -616,15 +669,19 @@ void compute(ggml_tensor * dst, const ggml_tensor * wt, const ggml_tensor * xt, 
                 GGML_ABORT("dark-pouw: settled decrypt of %s (call %llu) refused mismatched token", wt->name, (unsigned long long) call);
             }
         } else {
-            cmlwe_decrypt(key, ct, w, yp, z, dt, w_i8_ptr, hp);
+            cmlwe_decrypt(key, ct, w, yp, z, dt, nullptr, hp);
         }
     }
     ms.custodian = dt.custodian_ms;
     ms.combine = dt.combine_ms;
 
-    for (int64_t t = 0; t < T; ++t) {
-        for (int64_t c = 0; c < N; ++c) {
-            y[t * N + c] = sx[t] * w.row_scale[c] * (float) z[t * N + c];
+    if (seal_only) {
+        memset(y, 0, (size_t) T * (size_t) N * sizeof(float));
+    } else {
+        for (int64_t t = 0; t < T; ++t) {
+            for (int64_t c = 0; c < N; ++c) {
+                y[t * N + c] = sx[t] * w.row_scale[c] * (float) z[t * N + c];
+            }
         }
     }
 
@@ -696,6 +753,8 @@ void write_stats() {
        << ", \"gpu_checked_row_counts\": " << S->gpu_checked_m.size() << ", \"gpu_kernel_ms_total\": " << S->gpu_kernel_ms << ",\n  \"calls\": " << S->calls << ", \"rekeys\": " << S->rekeys << ", \"weights_prepared\": " << S->weights.size()
        << ", \"weight_setup_ms_total\": " << S->setup_ms << ", \"hints_cached_weights\": " << S->hints_cached
        << ", \"hints_mb\": " << (double) S->hints_bytes_used / (1024.0 * 1024.0)
+       << ", \"per_weight_keys\": " << S->weights.size()
+       << ", \"keys_mb\": " << (double) S->keys_bytes_used / (1024.0 * 1024.0)
        << ",\n  \"tile_verifies\": " << S->tile_verifies << ", \"tile_failures\": " << S->tile_fail << ", \"tile_verify_ms_total\": " << S->tile_verify_ms
        << ", \"settlements\": " << S->settles << ", \"settlement_failures\": " << S->settle_fail
        << ", \"checks\": " << S->checks << ", \"rel_err_mean\": " << (S->checks ? S->check_err_sum / S->checks : 0.0) << ", \"rel_err_max\": " << S->check_err_max
@@ -710,22 +769,29 @@ void write_stats() {
     }
     js << "\n  },\n  \"keys_by_k\": {";
     first = true;
-    for (const auto & kv : S->keys) {
-        // core-SVP bits against one corrupt custodian at the active security table
+    std::map<std::tuple<int64_t, int, int>, const cmlwe_key *> key_profiles;
+    for (const auto & wkv : S->weights) {
+        const cmlwe_key & k = wkv.second.key;
+        if (k.d > 0) {
+            key_profiles[std::make_tuple(k.k, k.cp.n_planes, k.d)] = &k;
+        }
+    }
+    for (const auto & kv : key_profiles) {
         static const double CLASSICAL_128[10] = {0, 0, 0, 0, 243.9, 187.6, 149.5, 157.0, 162.9, 167.9};
         static const double QUANTUM_128[10]   = {0, 0, 0, 0, 218.0, 168.6, 134.8, 141.6, 147.0, 151.6};
         static const double CLASSICAL_80[10]  = {0, 145.1, 92.7, 96.4, 91.7, 88.8, 91.7, 89.4, 91.7, 90.5};
         static const double QUANTUM_80[10]    = {0, 128.0, 83.2, 86.7, 82.8, 80.2, 82.8, 81.1, 83.1, 81.9};
-        const bool is_80 = kv.second.sec == security_level::everyday_80;
-        const int64_t kk = std::get<0>(kv.first);
-        const int np = kv.second.cp.n_planes;
-        const int d_tbl = min_secure_d_lwe(np, kv.second.sec);
-        const bool at_table = (is_80 ? np >= 1 : np >= 4) && kv.second.d == d_tbl;
+        const cmlwe_key & key = *kv.second;
+        const bool is_80 = key.sec == security_level::everyday_80;
+        const int64_t kk = key.k;
+        const int np = key.cp.n_planes;
+        const int d_tbl = min_secure_d_lwe(np, key.sec);
+        const bool at_table = (is_80 ? np >= 1 : np >= 4) && key.d == d_tbl;
         const double cl_b = is_80 ? CLASSICAL_80[np] : CLASSICAL_128[np];
         const double qu_b = is_80 ? QUANTUM_80[np] : QUANTUM_128[np];
-        js << (first ? "\n" : ",\n") << "    \"" << kk << "_p" << np << "\": {\"k\": " << kk << ", \"n_planes\": " << np << ", \"log2_q\": " << std::log2((double) kv.second.cp.q)
-           << ", \"delta\": " << kv.second.cp.delta << ", \"d_lwe\": " << kv.second.d << ", \"d_lwe_table\": " << d_tbl
-           << ", \"security_bits\": " << (int) kv.second.sec
+        js << (first ? "\n" : ",\n") << "    \"" << kk << "_p" << np << "\": {\"k\": " << kk << ", \"n_planes\": " << np << ", \"log2_q\": " << std::log2((double) key.cp.q)
+           << ", \"delta\": " << key.cp.delta << ", \"d_lwe\": " << key.d << ", \"d_lwe_table\": " << d_tbl
+           << ", \"security_bits\": " << (int) key.sec
            << ", \"core_svp_classical_bits_at_table_d\": " << (at_table ? std::to_string(cl_b) : "null")
            << ", \"core_svp_quantum_bits_at_table_d\": " << (at_table ? std::to_string(qu_b) : "null") << "}";
         first = false;
@@ -745,16 +811,8 @@ void write_stats() {
             S->custodian_stats = S->dnl->finish();
         }
         static const char * NAMES[5] = {"", "rms_norm", "silu", "swiglu", "soft_max"};
-        js << ",\n  \"nonlin\": {\"profile_cleartext_measurement_only\": " << (S->nonlin_profile ? "true" : "false") << ", \"custodian_threads\": " << S->nonlin_threads << ", \"check_every\": " << S->nonlin_check_every;
-        if (S->nonlin_profile) {
-            js << ", \"rms_rows_eps_sets_scale\": " << S->prof_rms_ec_rows << ", \"input_profile\": {";
-            for (int k2 = 1; k2 <= 4; ++k2) {
-                js << (k2 > 1 ? ", " : "") << "\"" << NAMES[k2] << "\": {\"max_abs_in0\": " << S->prof_abs_max[k2][0] << ", \"max_abs_in1\": " << S->prof_abs_max[k2][1] << ", \"hist_log2\": [";
-                for (int b = 0; b < 8; ++b) js << (b ? ", " : "") << S->prof_hist[k2][b];
-                js << "]}";
-            }
-            js << "}";
-        }
+        js << ",\n  \"nonlin\": {\"custodian_threads\": " << S->nonlin_threads << ", \"check_every\": " << S->nonlin_check_every
+           << ", \"sealed_share_routed_calls\": " << S->nl_sealed_routed;
         if (S->dnl) {
             js << ", \"client_bytes_sent\": " << S->dnl->bytes_sent << ", \"client_bytes_recv\": " << S->dnl->bytes_recv << ", \"mac_checked_outputs\": " << S->dnl->mac_checked_outputs;
         }
@@ -823,151 +881,148 @@ void * nl_prepare(int kind, const ggml_tensor * node, void *) {
     return &slot;
 }
 
-double max_abs_diff(const std::vector<float> & a, const std::vector<float> & b, double * ref_abs) {
-    double m = 0, ra = 0;
-    for (size_t i = 0; i < a.size(); ++i) {
-        m = std::max(m, std::fabs((double) a[i] - (double) b[i]));
-        ra = std::max(ra, std::fabs((double) b[i]));
-    }
-    *ref_abs = std::max(*ref_abs, ra);
-    return m;
-}
-
 void nl_compute(ggml_tensor * dst, void * data, void *) {
     std::lock_guard<std::mutex> lk(S->mu);
     const nl_rec & r = *(const nl_rec *) data;
-    if (!S->dnl && !S->nonlin_profile) {
+    if (!S->dnl) {
         S->dnl = new dnl_client(S->nonlin_bin, S->nonlin_threads);
     }
     const int k = r.kind;
-    const bool prof = S->nonlin_profile;
-    const bool check = prof || (S->nonlin_check_every > 0 && S->nl_calls[k] % (uint64_t) S->nonlin_check_every == 0);
-    auto hist = [&](const std::vector<float> & v, int slot) {
-        for (float f : v) {
-            const double a = std::fabs((double) f);
-            S->prof_abs_max[k][slot] = std::max(S->prof_abs_max[k][slot], a);
-            if (slot == 0) {
-                int b = a < 1 ? 0 : std::min(7, 1 + (int) std::floor(std::log2(a)));
-                S->prof_hist[k][b]++;
-            }
-        }
-    };
     S->nl_calls[k]++;
-    std::vector<float> y((size_t) ggml_nelements(dst)), ref;
+    const size_t n_out = (size_t) ggml_nelements(dst);
+    std::vector<float> y(n_out, 0.0f);
+    std::array<std::vector<uint64_t>, 3> out_sh;
+
+    auto find_sealed = [&](const ggml_tensor * t) -> const sealed_tensor_entry * {
+        if (!t || !ggml_is_contiguous(t)) return nullptr;
+        auto it = S->sealed_shares.find(t->data);
+        if (it == S->sealed_shares.end()) return nullptr;
+        if (it->second.rows * it->second.cols != ggml_nelements(t)) return nullptr;
+        return &it->second;
+    };
+
     if (k == LLAMA_NONLIN_RMS_NORM) {
-        const auto x = f32_rows(dst->src[0]);
-        const int64_t d = dst->src[0]->ne[0], rows = (int64_t) x.size() / d;
-        if (prof) {
-            hist(x, 0);
-            for (int64_t i = 0; i < rows; ++i) {
-                double amax = 0;
-                for (int64_t j = 0; j < d; ++j) amax = std::max(amax, (double) std::fabs(x[i * d + j]));
-                // e_c > e_x exactly when d eps 2^-2 e_x >= d / 2 with max |x 2^-e_x| in (1/2, 1]
-                S->prof_rms_ec_rows += amax * amax < 2.0 * r.eps;
+        const ggml_tensor * src0 = dst->src[0];
+        const int64_t d = src0->ne[0], rows = ggml_nelements(src0) / d;
+        if (const sealed_tensor_entry * se = find_sealed(src0)) {
+            S->nl_sealed_routed++;
+            const int e_pub = dnl_public_rms_exp(r.eps, d, se->pub_abs_bound);
+            std::array<std::vector<uint64_t>, 3> x24_sh, x20_sh;
+            if (se->frac_bits == 0) {
+                dnl_scale_int_shares(se->sh.z, rows, d, se->sx.data(), se->sw.data(), DNL_X_FRAC, e_pub, x24_sh);
+                dnl_scale_int_shares(se->sh.z, rows, d, se->sx.data(), se->sw.data(), 20, e_pub, x20_sh);
+            } else {
+                const float one_r = 1.0f;
+                std::vector<float> ones_r((size_t) rows, one_r), ones_c((size_t) d, one_r);
+                dnl_scale_int_shares(se->sh.z, rows, d, ones_r.data(), ones_c.data(), DNL_X_FRAC - se->frac_bits, e_pub, x24_sh);
+                dnl_scale_int_shares(se->sh.z, rows, d, ones_r.data(), ones_c.data(), 20 - se->frac_bits, e_pub, x20_sh);
             }
+            S->dnl->rms_norm_shares(x24_sh, x20_sh, rows, d, r.eps, e_pub, &out_sh, y.data());
         } else {
-            S->dnl->rms_norm(x.data(), rows, d, r.eps, y.data());
-        }
-        if (check) {
-            ref.resize(x.size());
-            for (int64_t i = 0; i < rows; ++i) {
-                double ss = 0;
-                for (int64_t j = 0; j < d; ++j) ss += (double) x[i * d + j] * x[i * d + j];
-                const double inv = 1.0 / std::sqrt(ss / d + r.eps);
-                for (int64_t j = 0; j < d; ++j) ref[i * d + j] = (float) (x[i * d + j] * inv);
-            }
+            const auto x = f32_rows(src0);
+            S->dnl->rms_norm(x.data(), rows, d, r.eps, &out_sh, y.data());
         }
     } else if (k == LLAMA_NONLIN_SILU) {
-        const auto g = f32_rows(dst->src[0]);
-        if (prof) {
-            hist(g, 0);
+        const ggml_tensor * src0 = dst->src[0];
+        if (const sealed_tensor_entry * se = find_sealed(src0)) {
+            S->nl_sealed_routed++;
+            std::array<std::vector<uint64_t>, 3> g_sh;
+            if (se->frac_bits == 0) {
+                dnl_scale_int_shares(se->sh.z, se->rows, se->cols, se->sx.data(), se->sw.data(), DNL_GATE_FRAC, 0, g_sh);
+            } else {
+                g_sh = se->sh.z;
+            }
+            S->dnl->silu_shares(g_sh, (int64_t) n_out, &out_sh, y.data());
         } else {
-            S->dnl->silu(g.data(), (int64_t) g.size(), y.data());
-        }
-        if (check) {
-            ref.resize(g.size());
-            for (size_t i = 0; i < g.size(); ++i) ref[i] = (float) (g[i] / (1.0 + std::exp(-(double) g[i])));
+            const auto g = f32_rows(src0);
+            S->dnl->silu(g.data(), (int64_t) g.size(), &out_sh, y.data());
         }
     } else if (k == LLAMA_NONLIN_SWIGLU) {
         const ggml_tensor * a = dst->src[0];
         const ggml_tensor * b = dst->src[1];
-        const auto av = f32_rows(a);
-        const int64_t nc = dst->ne[0], nr = ggml_nrows(dst);
-        std::vector<float> g((size_t) (nr * nc)), u((size_t) (nr * nc));
-        if (b) {
-            const auto bv = f32_rows(b);
-            g = av;
-            u = bv;
-        } else {
-            // merged rows of 2 nc: silu half first unless swapped (ggml_compute_forward_swiglu_f32)
-            for (int64_t i = 0; i < nr; ++i)
-                for (int64_t j = 0; j < nc; ++j) {
-                    g[(size_t) (i * nc + j)] = av[(size_t) (i * 2 * nc + (r.swapped ? nc : 0) + j)];
-                    u[(size_t) (i * nc + j)] = av[(size_t) (i * 2 * nc + (r.swapped ? 0 : nc) + j)];
+        const sealed_tensor_entry * sa = find_sealed(a);
+        const sealed_tensor_entry * sb = b ? find_sealed(b) : nullptr;
+        if (b && sa && sb && sa->frac_bits == 0 && sb->frac_bits == 0) {
+            S->nl_sealed_routed++;
+            std::array<std::vector<uint64_t>, 3> g_sh, u_sh;
+            dnl_scale_int_shares(sa->sh.z, sa->rows, sa->cols, sa->sx.data(), sa->sw.data(), DNL_GATE_FRAC, 0, g_sh);
+            dnl_scale_int_shares(sb->sh.z, sb->rows, sb->cols, sb->sx.data(), sb->sw.data(), DNL_UP_FRAC, 0, u_sh);
+            S->dnl->swiglu_shares(g_sh, u_sh, (int64_t) n_out, &out_sh, y.data());
+        } else if (!b && sa && sa->frac_bits == 0) {
+            S->nl_sealed_routed++;
+            const int64_t nc = dst->ne[0], nr = ggml_nrows(dst);
+            std::array<std::vector<uint64_t>, 3> g_raw, u_raw, g_sh, u_sh;
+            for (int p = 0; p < 3; ++p) {
+                g_raw[p].resize((size_t) (nr * nc));
+                u_raw[p].resize((size_t) (nr * nc));
+                for (int64_t i = 0; i < nr; ++i) {
+                    for (int64_t j = 0; j < nc; ++j) {
+                        g_raw[p][(size_t) (i * nc + j)] = sa->sh.z[p][(size_t) (i * 2 * nc + (r.swapped ? nc : 0) + j)];
+                        u_raw[p][(size_t) (i * nc + j)] = sa->sh.z[p][(size_t) (i * 2 * nc + (r.swapped ? 0 : nc) + j)];
+                    }
                 }
-        }
-        if (prof) {
-            hist(g, 0);
-            hist(u, 1);
+            }
+            const float * sw_g = sa->sw.data() + (r.swapped ? nc : 0);
+            const float * sw_u = sa->sw.data() + (r.swapped ? 0 : nc);
+            dnl_scale_int_shares(g_raw, nr, nc, sa->sx.data(), sw_g, DNL_GATE_FRAC, 0, g_sh);
+            dnl_scale_int_shares(u_raw, nr, nc, sa->sx.data(), sw_u, DNL_UP_FRAC, 0, u_sh);
+            S->dnl->swiglu_shares(g_sh, u_sh, nr * nc, &out_sh, y.data());
         } else {
-            S->dnl->swiglu(g.data(), u.data(), (int64_t) g.size(), y.data());
-        }
-        if (check) {
-            ref.resize(g.size());
-            for (size_t i = 0; i < g.size(); ++i) ref[i] = (float) (g[i] / (1.0 + std::exp(-(double) g[i])) * u[i]);
+            const auto av = f32_rows(a);
+            const int64_t nc = dst->ne[0], nr = ggml_nrows(dst);
+            std::vector<float> g((size_t) (nr * nc)), u((size_t) (nr * nc));
+            if (b) {
+                g = av;
+                u = f32_rows(b);
+            } else {
+                for (int64_t i = 0; i < nr; ++i)
+                    for (int64_t j = 0; j < nc; ++j) {
+                        g[(size_t) (i * nc + j)] = av[(size_t) (i * 2 * nc + (r.swapped ? nc : 0) + j)];
+                        u[(size_t) (i * nc + j)] = av[(size_t) (i * 2 * nc + (r.swapped ? 0 : nc) + j)];
+                    }
+            }
+            S->dnl->swiglu(g.data(), u.data(), (int64_t) g.size(), &out_sh, y.data());
         }
     } else if (k == LLAMA_NONLIN_SOFT_MAX) {
         const ggml_tensor * kq = dst->src[0];
         const ggml_tensor * mk = dst->src[1];
-        const auto sv = f32_rows(kq);
         const int64_t len = kq->ne[0];
-        std::vector<float> s(sv.size());
-        std::vector<uint8_t> masked(sv.size(), 0);
-        size_t o = 0;
-        for (int64_t i3 = 0; i3 < kq->ne[3]; ++i3)
-            for (int64_t i2 = 0; i2 < kq->ne[2]; ++i2)
-                for (int64_t i1 = 0; i1 < kq->ne[1]; ++i1) {
-                    const char * mrow = mk ? (const char *) mk->data + i1 * mk->nb[1] + (i2 % mk->ne[2]) * mk->nb[2] + (i3 % mk->ne[3]) * mk->nb[3] : nullptr;
-                    for (int64_t i0 = 0; i0 < len; ++i0, ++o) {
-                        float m = 0.0f;
-                        if (mrow) {
-                            m = mk->type == GGML_TYPE_F16 ? ggml_fp16_to_fp32(*(const ggml_fp16_t *) (mrow + i0 * mk->nb[0])) : *(const float *) (mrow + i0 * mk->nb[0]);
-                        }
-                        s[o] = sv[o] * r.scale + m;
-                        // -inf is a masked entry (exp(-inf) = 0 in the stock op); NaN or +inf aborts in the client
-                        masked[o] = std::isinf(s[o]) && s[o] < 0;
-                    }
-                }
-        const int64_t rows = (int64_t) s.size() / len;
-        if (prof) {
-            std::vector<float> shifted;
-            for (int64_t i = 0; i < rows; ++i) {
-                double mx = -INFINITY;
-                for (int64_t j = 0; j < len; ++j) if (!masked[i * len + j]) mx = std::max(mx, (double) s[i * len + j]);
-                for (int64_t j = 0; j < len; ++j) if (!masked[i * len + j]) shifted.push_back((float) (s[i * len + j] - mx));
-            }
-            hist(shifted, 0);
+        const int64_t rows = ggml_nelements(kq) / len;
+        if (const sealed_tensor_entry * se = find_sealed(kq); se && !mk && se->frac_bits == 0) {
+            S->nl_sealed_routed++;
+            std::vector<float> sx_scaled = se->sx;
+            for (float & v : sx_scaled) v *= r.scale;
+            std::array<std::vector<uint64_t>, 3> s_sh;
+            dnl_scale_int_shares(se->sh.z, rows, len, sx_scaled.data(), se->sw.data(), DNL_SCORE_FRAC, 0, s_sh);
+            S->dnl->soft_max_shares(s_sh, nullptr, rows, len, &out_sh, y.data());
         } else {
-            S->dnl->soft_max(s.data(), masked.data(), rows, len, y.data());
+            const auto sv = f32_rows(kq);
+            std::vector<float> s(sv.size());
+            std::vector<uint8_t> masked(sv.size(), 0);
+            size_t o = 0;
+            for (int64_t i3 = 0; i3 < kq->ne[3]; ++i3)
+                for (int64_t i2 = 0; i2 < kq->ne[2]; ++i2)
+                    for (int64_t i1 = 0; i1 < kq->ne[1]; ++i1) {
+                        const char * mrow = mk ? (const char *) mk->data + i1 * mk->nb[1] + (i2 % mk->ne[2]) * mk->nb[2] + (i3 % mk->ne[3]) * mk->nb[3] : nullptr;
+                        for (int64_t i0 = 0; i0 < len; ++i0, ++o) {
+                            float m = 0.0f;
+                            if (mrow) {
+                                m = mk->type == GGML_TYPE_F16 ? ggml_fp16_to_fp32(*(const ggml_fp16_t *) (mrow + i0 * mk->nb[0])) : *(const float *) (mrow + i0 * mk->nb[0]);
+                            }
+                            s[o] = sv[o] * r.scale + m;
+                            masked[o] = std::isinf(s[o]) && s[o] < 0;
+                        }
+                    }
+            S->dnl->soft_max(s.data(), masked.data(), rows, len, &out_sh, y.data());
         }
-        if (check) {
-            ref.assign(s.size(), 0.0f);
-            for (int64_t i = 0; i < rows; ++i) {
-                double mx = -INFINITY, z = 0;
-                for (int64_t j = 0; j < len; ++j) if (!masked[i * len + j]) mx = std::max(mx, (double) s[i * len + j]);
-                for (int64_t j = 0; j < len; ++j) if (!masked[i * len + j]) z += std::exp(s[i * len + j] - mx);
-                for (int64_t j = 0; j < len; ++j) ref[i * len + j] = masked[i * len + j] ? 0.0f : (float) (std::exp(s[i * len + j] - mx) / z);
-            }
-        }
     }
-    if (prof) {
-        put_f32_rows(dst, ref);
-        return;
-    }
-    if (check) {
-        S->nl_checks[k]++;
-        S->nl_err_max[k] = std::max(S->nl_err_max[k], max_abs_diff(y, ref, &S->nl_ref_abs_max[k]));
-    }
+    sealed_tensor_entry se_dst;
+    se_dst.rows = ggml_nrows(dst);
+    se_dst.cols = dst->ne[0];
+    se_dst.sh.z = std::move(out_sh);
+    se_dst.frac_bits = DNL_OUT_FRAC;
+    se_dst.pub_abs_bound = 64.0;
+    S->sealed_shares[dst->data] = std::move(se_dst);
     put_f32_rows(dst, y);
 }
 
@@ -1032,18 +1087,10 @@ extern "C" __attribute__((visibility("default"))) const llama_mul_mat_hook_i * l
         S->check_every = env_int("DPW_CHECK", 0);
         S->target_bits = env_int("DPW_TARGET_BITS", 20);
         S->pad = env_int("DPW_PAD", SUB);
-        S->cache_w8 = env_int("DPW_CACHE_W8", 0) != 0;
-        S->nonlin_profile = env_int("DPW_NONLIN_PROFILE", 0) != 0;
-        S->nonlin = env_int("DPW_NONLIN", 0) != 0 || S->nonlin_profile;
-        if (S->nonlin_profile && env_int("DPW_NONLIN", 0) != 0) {
-            GGML_ABORT("dark-pouw: DPW_NONLIN=1 and DPW_NONLIN_PROFILE=1 together: the profile computes in cleartext; set one");
-        }
-        if (S->nonlin_profile) {
-            fprintf(stderr, "dark-pouw: DPW_NONLIN_PROFILE=1: RMS_NORM, SILU, SWIGLU, SOFT_MAX run in CLEARTEXT here (measurement of their input ranges, not a dark mode)\n");
-        }
+        S->nonlin = env_int("DPW_NONLIN", 0) != 0;
         S->nonlin_threads = env_int("DPW_NONLIN_THREADS", 2);
         S->nonlin_check_every = env_int("DPW_NONLIN_CHECK", 0);
-        if (S->nonlin && !S->nonlin_profile) {
+        if (S->nonlin) {
             const char * b = getenv("DPW_NONLIN_BIN");
             if (!b) {
                 GGML_ABORT("dark-pouw: DPW_NONLIN=1 needs DPW_NONLIN_BIN (the dark_custodiand binary of the dark-pouw crate)");

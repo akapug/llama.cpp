@@ -12,6 +12,8 @@
 #include <vulkan/vulkan.h>
 
 #include <algorithm>
+#include <cctype>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -123,6 +125,7 @@ struct gpu_ctx {
     double ts_period_ns = 1.0;
     VkDeviceSize ssbo_align = 256;
     bool dot4 = false;
+    int dev_index = -1;
     struct slot {
         // device-local per-plane buffers: a1, pl, fr, mid, c, best; host-visible staging (up) and read-back (down)
         buf d_a1, d_pl, d_fr, d_mid, d_c, d_best, up, down;
@@ -267,7 +270,117 @@ bool upload_now(gpu_ctx * c, buf & dst, const void * data, size_t len, std::stri
     return true;
 }
 
+std::string vk_vendor_name(uint32_t vid) {
+    switch (vid) {
+        case 0x1002: return "AMD";
+        case 0x10DE: return "NVIDIA";
+        case 0x8086: return "Intel";
+        case 0x106B: return "Apple";
+        case 0x13B5: return "ARM";
+        case 0x5143: return "Qualcomm";
+        case 0x10005: return "Mesa/CPU";
+        default: {
+            char buf[16];
+            snprintf(buf, sizeof buf, "0x%04x", vid);
+            return buf;
+        }
+    }
+}
+
+std::string vk_type_name(VkPhysicalDeviceType t) {
+    switch (t) {
+        case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU:   return "DISCRETE";
+        case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: return "INTEGRATED";
+        case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU:    return "VIRTUAL";
+        case VK_PHYSICAL_DEVICE_TYPE_CPU:            return "CPU";
+        default:                                     return "OTHER";
+    }
+}
+
+bool vk_is_cpu_or_sw(const VkPhysicalDeviceProperties & p) {
+    if (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) return true;
+    std::string nm = p.deviceName;
+    for (char & ch : nm) ch = (char) tolower((unsigned char) ch);
+    return nm.find("llvmpipe") != std::string::npos || nm.find("lavapipe") != std::string::npos ||
+           nm.find("swiftshader") != std::string::npos;
+}
+
+uint64_t vk_vram_mb(VkPhysicalDevice phys) {
+    VkPhysicalDeviceMemoryProperties mp{};
+    vkGetPhysicalDeviceMemoryProperties(phys, &mp);
+    uint64_t total = 0;
+    for (uint32_t i = 0; i < mp.memoryHeapCount; ++i) {
+        if (mp.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+            total += (uint64_t) mp.memoryHeaps[i].size;
+        }
+    }
+    return total / (1024ULL * 1024ULL);
+}
+
+bool vk_has_compute_ts(VkPhysicalDevice phys, uint32_t * out_qfam = nullptr) {
+    uint32_t nq = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(phys, &nq, nullptr);
+    std::vector<VkQueueFamilyProperties> qf(nq);
+    vkGetPhysicalDeviceQueueFamilyProperties(phys, &nq, qf.data());
+    for (uint32_t i = 0; i < nq; ++i) {
+        if ((qf[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && qf[i].timestampValidBits > 0) {
+            if (out_qfam) *out_qfam = i;
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
+
+std::vector<gpu_device_info> gpu_list_devices(std::string & err) {
+    std::vector<gpu_device_info> out;
+    VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+    app.pApplicationName = "dark-pouw";
+    app.apiVersion = VK_API_VERSION_1_3;
+    VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+    ici.pApplicationInfo = &app;
+    VkInstance inst = VK_NULL_HANDLE;
+    VkResult r = vkCreateInstance(&ici, nullptr, &inst);
+    if (r != VK_SUCCESS) {
+        err = vkerr("vkCreateInstance", r);
+        return out;
+    }
+    uint32_t nd = 0;
+    vkEnumeratePhysicalDevices(inst, &nd, nullptr);
+    std::vector<VkPhysicalDevice> devs(nd);
+    if (nd > 0) vkEnumeratePhysicalDevices(inst, &nd, devs.data());
+    for (uint32_t i = 0; i < nd; ++i) {
+        VkPhysicalDeviceProperties props{};
+        vkGetPhysicalDeviceProperties(devs[i], &props);
+        VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+        VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        f2.pNext = &f13;
+        vkGetPhysicalDeviceFeatures2(devs[i], &f2);
+        gpu_device_info info;
+        info.index = (int) i;
+        info.name = props.deviceName;
+        info.vendor = vk_vendor_name(props.vendorID);
+        info.type = vk_type_name(props.deviceType);
+        info.vram_mb = vk_vram_mb(devs[i]);
+        info.shader_int64 = f2.features.shaderInt64 != VK_FALSE;
+        info.shader_dot4 = f13.shaderIntegerDotProduct != VK_FALSE;
+        const bool is_sw = vk_is_cpu_or_sw(props);
+        const bool has_vk13 = props.apiVersion >= VK_API_VERSION_1_3;
+        const bool has_q = vk_has_compute_ts(devs[i]);
+        info.supported = has_vk13 && info.shader_int64 && has_q && !is_sw;
+        if (!has_vk13) info.note = "needs Vulkan 1.3";
+        else if (!info.shader_int64) info.note = "no shaderInt64";
+        else if (!has_q) info.note = "no compute queue with timestamps";
+        else if (is_sw) info.note = "CPU/software (refused unless DPW_VK_DEVICE forces it)";
+        else info.note = "Vulkan " + std::to_string(VK_API_VERSION_MAJOR(props.apiVersion)) + "." +
+                         std::to_string(VK_API_VERSION_MINOR(props.apiVersion)) + "." +
+                         std::to_string(VK_API_VERSION_PATCH(props.apiVersion));
+        out.push_back(std::move(info));
+    }
+    vkDestroyInstance(inst, nullptr);
+    return out;
+}
 
 gpu_ctx * gpu_init(std::string & err) {
     gpu_ctx * c = new gpu_ctx();
@@ -285,19 +398,46 @@ gpu_ctx * gpu_init(std::string & err) {
     if (r != VK_SUCCESS) return fail(vkerr("vkCreateInstance", r));
     uint32_t nd = 0;
     vkEnumeratePhysicalDevices(c->inst, &nd, nullptr);
+    if (nd == 0) return fail("no Vulkan device");
     std::vector<VkPhysicalDevice> devs(nd);
     vkEnumeratePhysicalDevices(c->inst, &nd, devs.data());
-    // DPW_VK_DEVICE=i picks a device by index; otherwise the first discrete GPU, else the first device.
+
+    // DPW_VK_DEVICE=i picks an explicit index (only way to force CPU/llvmpipe).
+    // Otherwise pick the first supported DISCRETE GPU, then INTEGRATED, then non-CPU hardware; refuse CPU/llvmpipe.
+    const char * env_dev = getenv("DPW_VK_DEVICE");
     int pick = -1;
-    if (const char * v = getenv("DPW_VK_DEVICE")) pick = atoi(v);
-    VkPhysicalDeviceProperties props{};
-    for (uint32_t i = 0; i < nd && pick < 0; ++i) {
-        vkGetPhysicalDeviceProperties(devs[i], &props);
-        if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) pick = (int) i;
+    if (env_dev && env_dev[0] != '\0') {
+        pick = atoi(env_dev);
+        if (pick < 0 || pick >= (int) nd) {
+            return fail("DPW_VK_DEVICE=" + std::string(env_dev) + " out of range (0.." + std::to_string(nd - 1) + ")");
+        }
+    } else {
+        auto device_ready = [&](VkPhysicalDevice ph, VkPhysicalDeviceProperties & pr) -> bool {
+            vkGetPhysicalDeviceProperties(ph, &pr);
+            if (vk_is_cpu_or_sw(pr) || pr.apiVersion < VK_API_VERSION_1_3) return false;
+            VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+            VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+            f2.pNext = &f13;
+            vkGetPhysicalDeviceFeatures2(ph, &f2);
+            return f2.features.shaderInt64 && vk_has_compute_ts(ph);
+        };
+        VkPhysicalDeviceProperties pr{};
+        for (uint32_t i = 0; i < nd && pick < 0; ++i) {
+            if (device_ready(devs[i], pr) && pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) pick = (int) i;
+        }
+        for (uint32_t i = 0; i < nd && pick < 0; ++i) {
+            if (device_ready(devs[i], pr) && pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) pick = (int) i;
+        }
+        for (uint32_t i = 0; i < nd && pick < 0; ++i) {
+            if (device_ready(devs[i], pr)) pick = (int) i;
+        }
+        if (pick < 0) {
+            return fail("no supported hardware Vulkan GPU found (CPU/llvmpipe devices are refused unless DPW_VK_DEVICE=<idx> is set)");
+        }
     }
-    if (pick < 0) pick = 0;
-    if (nd == 0 || pick >= (int) nd) return fail("no Vulkan device");
+    c->dev_index = pick;
     c->phys = devs[(size_t) pick];
+    VkPhysicalDeviceProperties props{};
     vkGetPhysicalDeviceProperties(c->phys, &props);
     if (props.apiVersion < VK_API_VERSION_1_3) return fail(std::string(props.deviceName) + ": Vulkan 1.3 required");
     vkGetPhysicalDeviceMemoryProperties(c->phys, &c->memp);
@@ -311,16 +451,9 @@ gpu_ctx * gpu_init(std::string & err) {
     if (!f2.features.shaderInt64) return fail(std::string(props.deviceName) + ": shaderInt64 not supported");
     c->dot4 = f13.shaderIntegerDotProduct && getenv("DPW_VK_SCALAR") == nullptr;
 
-    uint32_t nq = 0;
-    vkGetPhysicalDeviceQueueFamilyProperties(c->phys, &nq, nullptr);
-    std::vector<VkQueueFamilyProperties> qf(nq);
-    vkGetPhysicalDeviceQueueFamilyProperties(c->phys, &nq, qf.data());
-    int qi = -1;
-    for (uint32_t i = 0; i < nq; ++i) {
-        if ((qf[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && qf[i].timestampValidBits > 0) { qi = (int) i; break; }
-    }
-    if (qi < 0) return fail("no compute queue with timestamps");
-    c->qfam = (uint32_t) qi;
+    uint32_t qi_u = 0;
+    if (!vk_has_compute_ts(c->phys, &qi_u)) return fail("no compute queue with timestamps");
+    c->qfam = qi_u;
     const float prio = 1.0f;
     VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     qci.queueFamilyIndex = c->qfam;
@@ -505,6 +638,8 @@ void gpu_free(gpu_ctx * c) {
 }
 
 std::string gpu_desc(const gpu_ctx * c) { return c ? c->desc : "none"; }
+
+int gpu_device_index(const gpu_ctx * c) { return c ? c->dev_index : -1; }
 
 int gpu_row_multiple(const gpu_ctx *) { return SUB; }
 
@@ -1040,6 +1175,76 @@ bool gpu_weight_probe_products(gpu_ctx * c, gpu_weight * gw, int nprobe, const u
             }
         }
     }
+    return true;
+}
+
+bool gpu_int8_gemm(gpu_ctx * c, gpu_weight * gw, const int8_t * a, int64_t rows,
+                   std::vector<int32_t> & out, double * gpu_ms, std::string & err) {
+    if (!c || !gw || !a || rows <= 0) {
+        err = "bad Vulkan int8 gemm args";
+        return false;
+    }
+    if (c->b_pending) {
+        err = "batch command buffer busy";
+        return false;
+    }
+    const int64_t k = gw->k, n = gw->n, kt = k / R;
+    const size_t align = (size_t) c->ssbo_align;
+    auto al = [&](size_t x) { return (x + align - 1) / align * align; };
+    const size_t in_bytes = (size_t) rows * (size_t) k;
+    const size_t out_bytes = (size_t) rows * (size_t) n * sizeof(int32_t);
+    if (!buf_ensure(c, c->b_up, al(in_bytes), true, err) ||
+        !buf_ensure(c, c->b_dev_in, al(in_bytes), false, err) ||
+        !buf_ensure(c, c->b_dev_out, al(out_bytes), false, err) ||
+        !buf_ensure(c, c->b_down, al(out_bytes), true, err)) {
+        return false;
+    }
+    memcpy(c->b_up.map, a, in_bytes);
+
+    VkDescriptorBufferInfo dbi[N_BIND_LIFT];
+    dbi[0] = VkDescriptorBufferInfo{c->b_dev_in.b, 0, al(in_bytes)};
+    dbi[1] = VkDescriptorBufferInfo{gw->blocks.b, 0, VK_WHOLE_SIZE};
+    dbi[2] = VkDescriptorBufferInfo{gw->has_q ? gw->q.b : c->dummy.b, 0, VK_WHOLE_SIZE};
+    dbi[3] = VkDescriptorBufferInfo{c->b_dev_out.b, 0, al(out_bytes)};
+    VkWriteDescriptorSet wr[N_BIND_LIFT];
+    for (uint32_t i = 0; i < N_BIND_LIFT; ++i) {
+        wr[i] = VkWriteDescriptorSet{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        wr[i].dstSet = c->b_lift_dset;
+        wr[i].dstBinding = i;
+        wr[i].descriptorCount = 1;
+        wr[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        wr[i].pBufferInfo = &dbi[i];
+    }
+    vkUpdateDescriptorSets(c->dev, N_BIND_LIFT, wr, 0, nullptr);
+
+    const uint32_t push[8] = {(uint32_t) rows, (uint32_t) k, (uint32_t) n, (uint32_t) kt, gw->has_q ? 1u : 0u, 0, 0, 0};
+    VkCommandBuffer cb = c->b_cb;
+    begin_cb(cb);
+    vkCmdResetQueryPool(cb, c->b_qpool, 0, 2);
+    VkBufferCopy cp_in{0, 0, (VkDeviceSize) al(in_bytes)};
+    vkCmdCopyBuffer(cb, c->b_up.b, c->b_dev_in.b, 1, &cp_in);
+    barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipe_lift);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->playout_lift, 0, 1, &c->b_lift_dset, 0, nullptr);
+    vkCmdPushConstants(cb, c->playout_lift, VK_SHADER_STAGE_COMPUTE_BIT, 0, PUSH_BYTES_LIFT, push);
+    vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, c->b_qpool, 0);
+    vkCmdDispatch(cb, (uint32_t) ((n + R - 1) / R), (uint32_t) ((rows + 15) / 16), 1);
+    vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, c->b_qpool, 1);
+    barrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    VkBufferCopy cp_out{0, 0, (VkDeviceSize) al(out_bytes)};
+    vkCmdCopyBuffer(cb, c->b_dev_out.b, c->b_down.b, 1, &cp_out);
+    barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+    vkEndCommandBuffer(cb);
+
+    if (!submit(c, cb, c->b_fence, err) || !wait_fence(c, c->b_fence, err)) return false;
+    if (gpu_ms) {
+        uint64_t tsv[2] = {0, 0};
+        if (vkGetQueryPoolResults(c->dev, c->b_qpool, 0, 2, sizeof(tsv), tsv, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
+            *gpu_ms = (double) (tsv[1] - tsv[0]) * c->ts_period_ns * 1e-6;
+        }
+    }
+    out.resize((size_t) rows * (size_t) n);
+    memcpy(out.data(), c->b_down.map, out_bytes);
     return true;
 }
 
