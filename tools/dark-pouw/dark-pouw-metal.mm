@@ -41,6 +41,7 @@ struct gpu_ctx {
     id<MTLDevice> dev;
     id<MTLCommandQueue> queue;
     id<MTLComputePipelineState> pso;
+    id<MTLComputePipelineState> pso_lpn;
     id<MTLComputePipelineState> pso_lift;
     id<MTLComputePipelineState> pso_settle;
     int nt = 0;
@@ -180,32 +181,43 @@ gpu_weight * gpu_weight_upload(gpu_ctx * ctx, const tern_weight & w) {
 
 void gpu_weight_free(gpu_weight * gw) { delete gw; }
 
-bool gpu_mine_plane(gpu_ctx * ctx, gpu_weight * gw, int64_t m, int64_t k, int64_t n, int t, const header & h,
-                    const uint8_t * a1, const uint8_t * pl, const uint8_t * fr, uint64_t target, int flags, int64_t n_out,
-                    std::vector<uint8_t> & c_prime, mine_stats & st, std::vector<mine_stats> * per_tile, gpu_run & run, std::string & err) {
+template<class F>
+static bool mine_plane(gpu_ctx * ctx, gpu_weight * gw, int64_t m, int64_t k, int64_t n, int t, const header & h,
+                    const F * a1, const F * pl, const F * fr, uint64_t target, int flags, int64_t n_out,
+                    std::vector<F> & c_prime, mine_stats & st, std::vector<mine_stats> * per_tile, gpu_run & run, std::string & err) {
     @autoreleasepool {
         const double t0 = now_ms();
-        if (m <= 0 || m % SUB || k % R || n % R || (gw && (gw->n != n || gw->k != k))) {
+        if (!ctx || m <= 0 || k <= 0 || n <= 0 || m % SUB || k % R || n % R || (gw && (gw->n != n || gw->k != k))) {
             err = "bad shape";
             return false;
         }
-        const int64_t mt = row_tiles(m), nt = n / R;
+        constexpr bool lpn = sizeof(F) == 4;
+        if (lpn && !ctx->pso_lpn) {
+            ctx->pso_lpn = build_pso(ctx->dev, 256, err, @"lpn_pouw");
+            if (!ctx->pso_lpn) return false;
+        }
+        const int edge = lpn ? SUB : R;
+        const int64_t mt = (m + edge - 1) / edge, nt = n / edge;
         id<MTLDevice> dev = ctx->dev;
         const MTLResourceOptions sh = MTLResourceStorageModeShared;
-        id<MTLBuffer> b_a1 = [dev newBufferWithBytes:(a1 ? a1 : pl) length:(size_t) (m * k) options:sh];
-        id<MTLBuffer> b_pl = pl ? [dev newBufferWithBytes:pl length:(size_t) (m * k) options:sh] : b_a1;
-        id<MTLBuffer> b_fr = fr ? [dev newBufferWithBytes:fr length:(size_t) (R * n) options:sh] : [dev newBufferWithLength:16 options:sh];
+        id<MTLBuffer> b_a1 = [dev newBufferWithBytes:(a1 ? a1 : pl) length:(size_t) (m * k) * sizeof(F) options:sh];
+        id<MTLBuffer> b_pl = pl ? [dev newBufferWithBytes:pl length:(size_t) (m * k) * sizeof(F) options:sh] : b_a1;
+        id<MTLBuffer> b_fr = fr ? [dev newBufferWithBytes:fr length:(size_t) (R * n) * sizeof(F) options:sh] : [dev newBufferWithLength:16 options:sh];
         uint64_t mid[25];
-        h.ticket_midstate(mid);
+        if (lpn) lpn_midstate(h, mid); else h.ticket_midstate(mid);
         id<MTLBuffer> b_mid = [dev newBufferWithBytes:mid length:sizeof(mid) options:sh];
         const int64_t n_out_buf = std::max<int64_t>(n_out, 1);
-        id<MTLBuffer> b_c = [dev newBufferWithLength:(size_t) (n_out_buf * n) options:sh];
+        id<MTLBuffer> b_c = [dev newBufferWithLength:(size_t) (n_out_buf * n) * sizeof(F) options:sh];
         id<MTLBuffer> b_best = [dev newBufferWithLength:(size_t) (mt * nt) * sizeof(gpu_best) options:sh];
         id<MTLBuffer> b_wdummy = nil;
         if (!gw) {
             b_wdummy = [dev newBufferWithLength:16 options:sh];
         }
 
+        if (!b_a1 || !b_pl || !b_fr || !b_mid || !b_c || !b_best || (gw && (!gw->blocks || !gw->q))) {
+            err = "Metal buffer allocation failed";
+            return false;
+        }
         gpu_args args = {};
         args.M = (int32_t) m; args.K = (int32_t) k; args.N = (int32_t) n; args.n_out = (int32_t) n_out;
         args.p = PRIMES[t];
@@ -213,29 +225,46 @@ bool gpu_mine_plane(gpu_ctx * ctx, gpu_weight * gw, int64_t m, int64_t k, int64_
         args.flags = flags | (gw && gw->has_q ? 4 : 0);
         args.target = target;
 
-        id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        [enc setComputePipelineState:ctx->pso];
-        [enc setBytes:&args length:sizeof(args) atIndex:0];
-        [enc setBuffer:b_a1 offset:0 atIndex:1];
-        [enc setBuffer:b_pl offset:0 atIndex:2];
-        [enc setBuffer:(gw ? gw->blocks : b_wdummy) offset:0 atIndex:3];
-        [enc setBuffer:(gw ? gw->q : b_wdummy) offset:0 atIndex:4];
-        [enc setBuffer:b_fr offset:0 atIndex:5];
-        [enc setBuffer:b_mid offset:0 atIndex:6];
-        [enc setBuffer:b_c offset:0 atIndex:7];
-        [enc setBuffer:b_best offset:0 atIndex:8];
-        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger) nt, (NSUInteger) mt, 1) threadsPerThreadgroup:MTLSizeMake((NSUInteger) ctx->nt, 1, 1)];
-        [enc endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
-        if (cb.status != MTLCommandBufferStatusCompleted) {
-            err = std::string("command buffer failed: ") + (cb.error ? [[cb.error description] UTF8String] : "?");
-            return false;
+        // Bound each submission on display GPUs while retaining global ticket coordinates.
+        const int64_t minimum = std::max<int64_t>(1, (1 << 14) / (k / R));
+        int64_t limit = lpn ? std::max<int64_t>(1, (1 << 18) / (k / R)) : mt * nt;
+        run.gpu_ms = 0;
+        for (int64_t base = 0; base < mt * nt;) {
+            const int64_t count = std::min(mt * nt - base, limit);
+            id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:(lpn ? ctx->pso_lpn : ctx->pso)];
+            [enc setBytes:&args length:sizeof(args) atIndex:0];
+            [enc setBuffer:b_a1 offset:0 atIndex:1];
+            [enc setBuffer:b_pl offset:0 atIndex:2];
+            [enc setBuffer:(gw ? gw->blocks : b_wdummy) offset:0 atIndex:3];
+            [enc setBuffer:(gw ? gw->q : b_wdummy) offset:0 atIndex:4];
+            [enc setBuffer:b_fr offset:0 atIndex:5];
+            [enc setBuffer:b_mid offset:0 atIndex:6];
+            [enc setBuffer:b_c offset:0 atIndex:7];
+            [enc setBuffer:b_best offset:0 atIndex:8];
+            if (lpn) {
+                const uint32_t origin = (uint32_t) base;
+                [enc setBytes:&origin length:sizeof(origin) atIndex:9];
+            }
+            const MTLSize grid = lpn ? MTLSizeMake(count, 1, 1) : MTLSizeMake(nt, mt, 1);
+            [enc dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(lpn ? 128 : ctx->nt, 1, 1)];
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.status != MTLCommandBufferStatusCompleted) {
+                if (lpn && limit > minimum && (cb.error.code == MTLCommandBufferErrorInternal || cb.error.code == MTLCommandBufferErrorTimeout)) {
+                    limit = std::max(minimum, limit / 4);
+                    continue;
+                }
+                err = std::string(flags & GPU_WONLY ? "denoise command buffer failed: " : "mining command buffer failed: ") + (cb.error ? [[cb.error description] UTF8String] : "?");
+                return false;
+            }
+            run.gpu_ms += (cb.GPUEndTime - cb.GPUStartTime) * 1e3;
+            base += count;
         }
-        run.gpu_ms = (cb.GPUEndTime - cb.GPUStartTime) * 1e3;
 
-        c_prime.assign((const uint8_t *) b_c.contents, (const uint8_t *) b_c.contents + n_out_buf * n);
+        c_prime.assign((const F *) b_c.contents, (const F *) b_c.contents + n_out_buf * n);
         const gpu_best * gb = (const gpu_best *) b_best.contents;
         st = mine_stats();
         if (per_tile) {
@@ -246,8 +275,8 @@ bool gpu_mine_plane(gpu_ctx * ctx, gpu_weight * gw, int64_t m, int64_t k, int64_
             s.subtiles = gb[q].subtiles;
             s.winners = gb[q].winners;
             s.best = gb[q].best;
-            s.bi = (uint16_t) (q / nt);
-            s.bj = (uint16_t) (q % nt);
+            s.bi = (uint16_t) ((q / nt) * edge / R);
+            s.bj = (uint16_t) ((q % nt) * edge / R);
             s.bl = (uint16_t) gb[q].l;
             s.su = (uint8_t) (gb[q].s / 8);
             s.sv = (uint8_t) (gb[q].s % 8);
@@ -259,6 +288,22 @@ bool gpu_mine_plane(gpu_ctx * ctx, gpu_weight * gw, int64_t m, int64_t k, int64_
         run.wall_ms = now_ms() - t0;
         return true;
     }
+}
+
+bool gpu_mine_plane(gpu_ctx * ctx, gpu_weight * gw, int64_t m, int64_t k, int64_t n, int t, const header & h,
+                    const uint8_t * a1, const uint8_t * pl, const uint8_t * fr, uint64_t target, int flags, int64_t n_out,
+                    std::vector<uint8_t> & c_prime, mine_stats & st, std::vector<mine_stats> * per_tile, gpu_run & run, std::string & err) {
+    return mine_plane(ctx, gw, m, k, n, t, h, a1, pl, fr, target, flags, n_out, c_prime, st, per_tile, run, err);
+}
+
+bool gpu_lpn_mine(gpu_ctx * ctx, gpu_weight * gw, int64_t m, int64_t k, int64_t n, const header & h,
+                  const uint32_t * a1, const uint32_t * pl, const uint32_t * fr, uint64_t target, int flags, int64_t n_out,
+                  std::vector<uint32_t> & c, mine_stats & st, gpu_run & run, std::string & err) {
+    if (!ctx || !gw || !lpn_shape(m, k, n) || !a1 || n_out <= 0 || n_out > m || (flags & ~(GPU_HASH | GPU_WONLY)) || (!(flags & GPU_WONLY) && (!pl || !fr))) {
+        err = "invalid LPN operands";
+        return false;
+    }
+    return mine_plane(ctx, gw, m, k, n, 0, h, a1, pl, fr, target, flags, n_out, c, st, nullptr, run, err);
 }
 
 bool gpu_mine_batch_begin(gpu_ctx *, gpu_weight *, int64_t, int64_t, int64_t, const header &,

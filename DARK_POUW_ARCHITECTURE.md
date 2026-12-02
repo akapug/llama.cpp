@@ -1,15 +1,73 @@
-# Dark-PoUW over PTQ1_0: fused K-loop miner, Everyday 80-bit security, GPU settlement, and verify-before-decrypt hook
+# Dark-PoUW over PTQ1_0 with exact M31 LPN and Compact-MLWE
 
 This tree adds an opt-in Dark-PoUW path to `llama.cpp` for ternary (`PTQ1_0`) weights:
 
-- `tools/dark-pouw/`: the miner and 3-custodian Compact-MLWE library (CPU reference with AArch64 `sdot`/NEON and x86 AVX2 / AVX-VNNI `vpdpbusd`, Metal batched kernels and host driver, Vulkan batched kernels and overlapped RADV host driver), unit and `#tooth` tests, a kernel benchmark, and a `dlopen`-able `mul_mat` hook.
+- `tools/dark-pouw/` contains both masking schemes, CPU and GPU miners, verification tests, the benchmark and the inference hook.
 - `include/llama.h`, `src/llama.cpp`, `src/llama-graph.cpp`: `llama_set_mul_mat_hook()` and the `LLAMA_MUL_MAT_HOOK_LIB` loader (57 lines). Without the hook nothing changes.
 
 Build with:
 - Metal (macOS Apple Silicon): `cmake -B build -DGGML_METAL=ON -DLLAMA_DARK_POUW=ON && cmake --build build -j8`
 - Vulkan (Linux Mesa RADV): `cmake -B build -DGGML_VULKAN=ON -DLLAMA_DARK_POUW=ON && cmake --build build -j16` (`dark-pouw-vulkan.cpp`, `dpw_mine.comp`, `dpw_lift.comp`, `dpw_settle_probe.comp`; needs `glslc`).
 
-## 1. Protocol (compatible with the `dark-pouw` reference crate)
+## Single-plane exact LPN
+
+Select `DPW_SCHEME=lpn` for the inference hook or `--scheme lpn` for the benchmark. Both default to `mlwe`. The LPN path multiplies signed 8-bit activations by the registered integer PTQ1_0 weights over the prime field with `p = 2^31 - 1`. It admits a weight when `2 * 128 * max_j ||W_j||_1 < p`. Centering the settled field result then recovers every entry of the signed integer product exactly. Activation quantization, group-scale quantization, and the nonlinear service's fixed-point encoding still affect the floating-point model result.
+
+### Masking and settlement
+
+For each input width, the hook expands one public `L^T` of shape `1024 x K`. Each registered weight caches one public `L^T W` of shape `1024 x N`. Five unsigned 7-bit limbs pass through the GPU's signed `gpu_int8_gemm`, with exact modular recombination. The CPU implements the same operation. The hint occupies `4096 * N` bytes across all three custodians. At 4,147,712 routed output columns this is 15.82 GiB, compared with 59.3 GiB for the three compact Standard128 MLWE hints at `L=127`. The LPN hook retains the hint for each weight it uses. `DPW_HINT_MB` governs MLWE.
+
+Each custodian adds `H_c L^T + S_c` to its input share, using fresh dense coefficients and exactly `t` distinct nonzero errors per row. Its private correction is `H_c (L^T W) + S_c W`. Successful calls reuse the public hint and settlement keys while drawing new masks. Successful operation has no sample-count rekey schedule.
+
+Each pair of custodians holds four independent secret vectors `r` and the corresponding `W r`. Settlement checks the miner's result against probe products of the input messages before releasing any share. A miner colluding with one custodian must still satisfy the honest pair's four checks. For one incorrect product the acceptance bound is `p^-4 < 2^-123`. Settlement is serialized and the first failed product retires the key. Pair {1,2} adds a fresh `m12` to the product seen by custodian 0 and cancels it in custodian 1's share.
+
+| K | Dual support floor | Standard128 t | Estimated ISD bits | Everyday80 t | Estimated ISD bits |
+|---:|---:|---:|---:|---:|---:|
+| 5120 | 913 | 437 | 178.2 | 291 | 127.8 |
+| 6144 | 905 | 539 | 179.7 | 358 | 128.6 |
+| 17408 | 864 | 1681 | 187.0 | 1119 | 134.1 |
+
+The profiles bound the per-check probability of missing all errors by `2^-130` and `2^-85`, respectively, conditional on the dual support floor. The first-moment bound for a randomly drawn public basis falling below that floor is `2^-40`. The classical information-set decoding estimates above are the minimum reported by SDFqEstimator over GF(M31), attained by Lee-Brickell. Other tiled widths above 2048 use the support-floor calculation and a Prange work-factor check. Privacy assumes decisional sparse LPN with fresh secrets per row.
+
+### Mining and sealed output
+
+The header binds the activation and PTQ1_0 weight roots and all dimensions. For each 128-wide slab, rejection sampling draws invertible right and left noise blocks in GL(128, M31). The miner hashes each 16 x 16 product subtile. A proof opens the activation strip and the registered PTQ1_0 block, checks full-block, off-diagonal and unfolding ranks over M31, recomputes the product and compares its ticket. `DPW_VERIFY_TILES` controls the tile opening. Product settlement runs on every LPN call.
+
+Vulkan supports 16-, 32-, 64- and 128-row tiles. Its packed integer-dot pipeline multiplies five 7-bit activation limbs by signed trits. The second product uses four 8-bit limbs per operand and seven Mersenne-folded diagonals. A scalar pipeline implements the same arithmetic. Metal uses exact half-precision integer operands and FP32 slab accumulators with balanced radix-256 digits. A SIMD group evaluates the 12-round permutation over each 1,024-byte subtile. Both paths retain the packed model weights on the GPU.
+
+With `DPW_NONLIN=1`, the hook can lift a centered M31 result directly into three additive Fp61 shares. A masked field opening and a shared comparison supply the wrap bit. Direct FFN gate/up projections leave the clear ggml output buffer zeroed, and the nonlinear hook sends a separate DNL2 input frame to each custodian. Nonlinear output authentication uses the service's MAC2 pair-seed frames. Apple builds use CommonCrypto and other builds use OpenSSL libcrypto. The linear custodian roles run inside the hook process. The nonlinear service starts three separate processes. The fixed-point handoff multiplies each share by the rounded public scale for the requested fractional precision.
+
+### Apple M2 Max measurements
+
+Synthetic PTQ1_0 weights, Standard128, `L=127`, 16-row padding, 12 host threads, three repetitions. Kernel times come from Metal command buffers. The MLWE column sums the fastest measured run for each of its six planes. The LPN column is the fastest of three single-plane runs. The mask column includes all three custodians' mask generation and exact corrections. The denoise column includes the weight-only GPU pass and host correction. Each timing covers one matrix call.
+
+| K x N | Rows | LPN mine (ms) | MLWE mine (ms) | MLWE / LPN | LPN mask (ms) | LPN denoise (ms) |
+|---|---:|---:|---:|---:|---:|---:|
+| 5120 x 17408 | 16 | 48.10 | 182.35 | 3.79x | 352.6 | 46.6 |
+| 5120 x 17408 | 64 | 173.00 | 301.29 | 1.74x | 1323.6 | 191.3 |
+| 5120 x 17408 | 512 | 1406.97 | 1286.69 | 0.91x | 9154.4 | 1834.0 |
+| 17408 x 5120 | 16 | 54.00 | 305.42 | 5.66x | 349.3 | 40.3 |
+| 17408 x 5120 | 64 | 189.45 | 503.36 | 2.66x | 1138.9 | 176.8 |
+| 17408 x 5120 | 512 | 1506.82 | 1459.41 | 0.97x | 8384.8 | 1806.4 |
+| 5120 x 34816 | 16 | 102.85 | 349.25 | 3.40x | 691.1 | 92.3 |
+| 5120 x 34816 | 64 | 372.99 | 578.15 | 1.55x | 2943.2 | 381.3 |
+| 5120 x 34816 | 512 | 4182.41 | 2569.79 | 0.61x | 35301.7 | 3719.5 |
+
+The one-time hint GEMMs took 530 ms, 729 ms, 1,014 ms on the GPU in the order shown above. Their hint buffers occupied 68, 20 and 136 MiB, respectively. Generating all three private masks and corrections on the host dominated the larger batches.
+
+```sh
+build/bin/llama-dark-pouw-bench --scheme lpn --synthetic 5120x17408,17408x5120,5120x34816 --security 128 -T 16,64,512 --no-cpu -o lpn.json
+build/bin/llama-dark-pouw-bench --scheme mlwe --synthetic --security 128 --planes 9 -T 16,64,512 --no-cpu -o mlwe.json
+build/bin/llama-dark-pouw-bench --scheme lpn -m model.gguf --tensors blk.0.ffn_down.weight --security 80 -T 16 --no-cpu
+build/bin/llama-dark-pouw-test --lpn-gpu
+```
+
+The CPU test pins the combined root, prepared operand checksums, complete mined matrix checksum, best ticket, count and coordinates against a Rust `mine_lpn_cpu` vector from revision `7117f8d`. Live Metal and software Vulkan (Mesa lavapipe, both scalar and packed-dot paths) matched the CPU output word for word at 16, 32, 64, 128 and 144 rows. All 19 Vulkan shader variants compiled with `glslc --target-env=vulkan1.3 -O` and passed `spirv-val`. The negative tests cover altered openings, coordinates in padding, a stacked-H substitution, and a forged product that leaves both output destinations untouched.
+
+The file `Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf` from `prism-ml/Ternary-Bonsai-2.5-27B-GGUF` at revision `28a7093cc25bc151cc2b284c5570f12ce343fdcf` passed the Everyday80 projection benchmark on `blk.0.ffn_down.weight`. In a one-token greedy run with `DPW_LAYERS=0 DPW_HEAD=0 DPW_SCHEME=lpn DPW_NONLIN=1`, all six routed projections passed tile and product verification, with zero rekeys. One sealed FFN handoff reached the nonlinear service, which authenticated 3,068,928 output elements across the model. Both stock and hooked inference emitted `xml` for the prompt `Hi`. The cold sealed run took 609 seconds with all 385 nonlinear calls delegated. A separate sealed projection-to-SiLU test checked all 128 outputs against floating-point SiLU with maximum absolute error 0.000090.
+
+
+## 1. Compact-MLWE protocol
 
 One matmul `Y = B W` (`B`: `M x K` Compact-MLWE ciphertext residues, `W`: `K x N` public scaled-ternary weights) is mined on CRT prime planes `p_t in {251, 241, 239, 233, 229, 227, 223}` (`6` planes at default `L = 127`, `5` planes at `L = 16` under `DPW_SECURITY=80` or `L <= 12` under `DPW_SECURITY=128`, `4` planes at `L = 1` under `DPW_SECURITY=80`). Per plane:
 

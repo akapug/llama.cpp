@@ -17,13 +17,15 @@ if (DPW_GPU STREQUAL "vulkan")
             if (variant STREQUAL "dot4")
                 list(APPEND defs -DDPW_DOT4)
             endif()
-            set(out ${CMAKE_CURRENT_BINARY_DIR}/dpw_mine_tm${tm}_${variant}.spv.inc)
-            add_custom_command(OUTPUT ${out}
-                COMMAND ${Vulkan_GLSLC_EXECUTABLE} -fshader-stage=compute --target-env=vulkan1.3 -O ${defs} -mfmt=num
-                        -o ${out} ${CMAKE_CURRENT_SOURCE_DIR}/dpw_mine.comp
-                DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/dpw_mine.comp
-                COMMENT "glslc dpw_mine.comp (TM=${tm}, ${variant})")
-            list(APPEND DPW_SPV_INCS ${out})
+            foreach(kernel dpw_mine lpn_pouw)
+                set(out ${CMAKE_CURRENT_BINARY_DIR}/${kernel}_tm${tm}_${variant}.spv.inc)
+                add_custom_command(OUTPUT ${out}
+                    COMMAND ${Vulkan_GLSLC_EXECUTABLE} -fshader-stage=compute --target-env=vulkan1.3 -O ${defs} -mfmt=num
+                            -o ${out} ${CMAKE_CURRENT_SOURCE_DIR}/${kernel}.comp
+                    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/${kernel}.comp
+                    COMMENT "glslc ${kernel}.comp (TM=${tm}, ${variant})")
+                list(APPEND DPW_SPV_INCS ${out})
+            endforeach()
         endforeach()
     endforeach()
     foreach (variant dot4 scalar)
@@ -59,6 +61,10 @@ endif()
 add_library(dark-pouw STATIC ${DPW_SOURCES})
 target_include_directories(dark-pouw PUBLIC . ${CMAKE_CURRENT_BINARY_DIR})
 target_link_libraries(dark-pouw PUBLIC ggml ${CMAKE_THREAD_LIBS_INIT})
+if (NOT APPLE)
+    find_package(OpenSSL REQUIRED COMPONENTS Crypto)
+    target_link_libraries(dark-pouw PRIVATE OpenSSL::Crypto)
+endif()
 target_compile_features(dark-pouw PUBLIC cxx_std_17)
 set_target_properties(dark-pouw PROPERTIES POSITION_INDEPENDENT_CODE ON)
 # The int8 kernels select AArch64 dotprod / AVX2 / AVX-VNNI at compile time; enable host ISA tuning when GGML_NATIVE is ON.

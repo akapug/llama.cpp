@@ -374,6 +374,10 @@ struct dpw_lift_args {
     uint rows, K, N, kt, has_q, pad0, pad1, pad2;
 };
 
+inline uint2 dpw_matrix_lane(uint lane) {
+    return uint2(((lane / 4) & 2) * 2 + (lane % 2) * 2, ((lane / 4) & 4) + ((lane / 2) % 4));
+}
+
 kernel void dpw_lift(
         constant dpw_lift_args & args [[buffer(0)]],
         device const char  * a   [[buffer(1)]],
@@ -382,59 +386,35 @@ kernel void dpw_lift(
         device int         * out [[buffer(4)]],
         uint2 tg  [[threadgroup_position_in_grid]],
         uint  tid [[thread_index_in_threadgroup]]) {
-    threadgroup char sa[16 * 32];
-    threadgroup char sb[32 * 128];
-    const uint j = tg.x, i = tg.y;
-    const uint tx = tid & 15u, ty = tid >> 4;
-    const uint K = args.K, N = args.N, kt = args.kt;
-    const bool has_q = args.has_q != 0u;
-    const uint row_base = i * 16u;
-
-    int tot[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-    for (uint l = 0; l < kt; ++l) {
-        int slab[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-        for (uint c = 0; c < 4u; ++c) {
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (tid < 128u) {
-                const uint k4 = tid & 7u, rloc = tid >> 3;
-                const uint grow = row_base + rloc;
-                for (uint b = 0; b < 4u; ++b) {
-                    sa[(c * 0u + k4 * 4u + b) * 16u + rloc] = grow < args.rows ? a[(size_t) grow * K + l * 128u + c * 32u + k4 * 4u + b] : 0;
-                }
+    const uint2 lane = dpw_matrix_lane(tid % 32);
+    const uint row = tg.y * 16 + lane.y, col = tg.x * 128 + (tid / 32) * 16 + lane.x;
+    int total[2][2][2] = {};
+    for (uint l = 0; l < args.kt; ++l) {
+        simdgroup_float8x8 acc[2][2];
+        for (uint i = 0; i < 2; ++i) for (uint j = 0; j < 2; ++j)
+            acc[i][j] = make_filled_simdgroup_matrix<float,8,8>(0);
+        // Each 128-wide slab fits exactly in FP32. Accumulate the slabs as signed integers.
+        for (uint z = 0; z < 128; z += 8) {
+            simdgroup_half8x8 left[2], right[2];
+            for (uint i = 0; i < 2; ++i) {
+                const uint r = row + 8 * i;
+                for (uint e = 0; e < 2; ++e)
+                    left[i].thread_elements()[e] = r < args.rows ? half(a[size_t(r) * args.K + l * 128 + z + lane.x + e]) : half(0);
             }
-            const uint col = tid & 127u;
-            const uint gcol = j * 128u + col;
-            device const uchar * blk = wb + ((size_t) gcol * kt + l) * 28u;
-            const uint kk0 = (tid >> 7) * 16u;
-            for (uint kk = 0; kk < 16u; ++kk) {
-                sb[(kk0 + kk) * 128u + col] = gcol < N ? (char) dpw_trit(blk, (int) (c * 32u + kk0 + kk)) : 0;
+            for (uint j = 0; j < 2; ++j) for (uint e = 0; e < 2; ++e) {
+                const uint c = col + 8 * j + e;
+                const size_t block = size_t(c) * args.kt + l;
+                right[j].thread_elements()[e] = c < args.N ? half(dpw_trit(wb + block * 28, z + lane.y) * (args.has_q ? wq[block] : 1)) : half(0);
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint kk = 0; kk < 32u; ++kk) {
-                const int av = (int) sa[kk * 16u + ty];
-                for (int y = 0; y < 8; ++y) {
-                    const uint col_loc = 64u * (uint) (y >> 2) + 4u * tx + (uint) (y & 3);
-                    slab[y] += av * (int) sb[kk * 128u + col_loc];
-                }
-            }
+            for (uint i = 0; i < 2; ++i) for (uint j = 0; j < 2; ++j)
+                simdgroup_multiply_accumulate(acc[i][j], left[i], right[j], acc[i][j]);
         }
-        if (has_q) {
-            for (int y = 0; y < 8; ++y) {
-                const uint gcol = j * 128u + 64u * (uint) (y >> 2) + 4u * tx + (uint) (y & 3);
-                if (gcol < N) {
-                    tot[y] += slab[y] * (int) wq[(size_t) gcol * kt + l];
-                }
-            }
-        } else {
-            for (int y = 0; y < 8; ++y) tot[y] += slab[y];
-        }
+        for (uint i = 0; i < 2; ++i) for (uint j = 0; j < 2; ++j) for (uint e = 0; e < 2; ++e)
+            total[i][j][e] += int(acc[i][j].thread_elements()[e]);
     }
-    const uint grow = row_base + ty;
-    if (grow < args.rows) {
-        for (int y = 0; y < 8; ++y) {
-            const uint gcol = j * 128u + 64u * (uint) (y >> 2) + 4u * tx + (uint) (y & 3);
-            if (gcol < N) out[(size_t) grow * N + gcol] = tot[y];
-        }
+    for (uint i = 0; i < 2; ++i) for (uint j = 0; j < 2; ++j) for (uint e = 0; e < 2; ++e) {
+        const uint r = row + 8 * i, c = col + 8 * j + e;
+        if (r < args.rows && c < args.N) out[size_t(r) * args.N + c] = total[i][j][e];
     }
 }
 
@@ -541,4 +521,134 @@ kernel void dpw_settle_probe(
 }
 #endif
 
+#endif
+
+#ifdef __METAL_VERSION__
+// One workgroup owns a 16 x 16 subtile. M31 identifies 2^32 with 2.
+inline uint lpn_fold(ulong x) {
+    const uint p = 0x7fffffff;
+    x = (x & p) + (x >> 31);
+    uint r = uint((x & p) + (x >> 31));
+    return r >= p ? r - p : r;
+}
+
+constant ushort lpn_rho[32] = {0, 1, 62, 28, 27, 36, 44, 6, 55, 20, 3, 10, 43, 25, 39, 41, 45, 15, 21, 8, 18, 2, 61, 56, 14};
+constant ushort lpn_pi[32] = {0, 6, 12, 18, 24, 3, 9, 10, 16, 22, 1, 7, 13, 19, 20, 4, 5, 11, 17, 23, 2, 8, 14, 15, 21};
+
+// One 32-lane SIMD group holds the 25 Keccak lanes.
+inline ulong lpn_shuffle(ulong x, ushort lane) {
+    return as_type<ulong>(simd_shuffle(as_type<uint2>(x), lane));
+}
+
+inline ulong lpn_ticket(constant ulong * mid, threadgroup const uint * tile, uint row, uint slab, uint col, ushort lane) {
+    ulong a = lane < 25 ? mid[lane] : 0ul;
+    ushort x = lane % 5, y = lane / 5;
+    ulong coords = (ulong(row / 8) << 16) | (ulong(slab) << 32) | (ulong(col / 8) << 48);
+    for (ushort block = 0; block < 8; ++block) {
+        uint word = block * 17 + lane;
+        if (lane < 17) {
+            if (word == 0) a ^= coords;
+            else if (word <= 128) {
+                uint i = 2 * (word - 1);
+                ulong carry = i ? tile[i-1] >> 16 : (row % 8) | ((col % 8) << 8);
+                a ^= carry | (ulong(tile[i]) << 16) | (ulong(tile[i+1]) << 48);
+            } else if (word == 129) a ^= (tile[255] >> 16) | (0x13ul << 16);
+            else if (word == 135) a ^= 0x80ul << 56;
+        }
+        for (ushort r = 0; r < 12; ++r) {
+            ulong parity = lpn_shuffle(a,x) ^ lpn_shuffle(a,ushort(x+5)) ^ lpn_shuffle(a,ushort(x+10)) ^
+                           lpn_shuffle(a,ushort(x+15)) ^ lpn_shuffle(a,ushort(x+20));
+            ulong d = lpn_shuffle(parity,ushort((x+4)%5)) ^ rotate(lpn_shuffle(parity,ushort((x+1)%5)),1ul);
+            ulong b = lpn_shuffle(rotate(a^d,ulong(lpn_rho[lane])),lpn_pi[lane]);
+            ulong next = lpn_shuffle(b,ushort((y%5)*5+(x+1)%5));
+            ulong next2 = lpn_shuffle(b,ushort((y%5)*5+(x+2)%5));
+            a = b ^ (~next & next2) ^ (lane == 0 ? DPW_RC[r] : 0ul);
+        }
+    }
+    return a;
+}
+
+inline half lpn_digit(uint biased, uint limb) {
+    return half(int((biased >> (8*limb)) & 255) - (limb < 3 ? 128 : 0));
+}
+
+kernel void lpn_pouw(constant dpw_args & args [[buffer(0)]], device const uint * a1 [[buffer(1)]],
+                     device const uint * pl [[buffer(2)]], device const uchar * wb [[buffer(3)]],
+                     device const char * wq [[buffer(4)]], device const uint * fr [[buffer(5)]],
+                     constant ulong * mid [[buffer(6)]], device uint * out [[buffer(7)]],
+                     device dpw_best * stats [[buffer(8)]], constant uint & origin [[buffer(9)]], uint2 group [[threadgroup_position_in_grid]],
+                     uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup uint tile[256];
+    const uint index = group.x + origin;
+    group = uint2(index % (args.N / 16), index / (args.N / 16));
+    const uint sg = tid / 32, lane = tid % 32;
+    const uint2 coord = dpw_matrix_lane(lane);
+    const uint fm = coord.y, fn = coord.x;
+    const uint row = group.y * 16 + (sg/2)*8 + fm;
+    const uint col = group.x * 16 + (sg%2)*8 + fn;
+    const uint kt = args.K / 128;
+    const bool wonly = (args.flags & DPW_F_WONLY) != 0;
+    uint c[2] = {};
+    uint winners = 0, best_l = 0;
+    ulong best = ~0ul;
+    for (uint l = 0; l < kt; ++l) {
+        simdgroup_float8x8 diag[7];
+        for (uint d = 0; d < 7; ++d) diag[d] = make_filled_simdgroup_matrix<float,8,8>(0);
+        const uint w0 = col * kt + l, w1 = w0 + kt;
+        const int q0 = (args.flags & DPW_F_Q) ? wq[w0] : 1;
+        const int q1 = (args.flags & DPW_F_Q) ? wq[w1] : 1;
+        for (uint z = 0; z < 128; z += 8) {
+            const uint ai = row * args.K + l * 128 + z + fn;
+            simdgroup_half8x8 wt;
+            wt.thread_elements()[0] = half(dpw_trit(wb + w0 * 28,z + fm) * q0);
+            wt.thread_elements()[1] = half(dpw_trit(wb + w1 * 28,z + fm) * q1);
+            uint2 av = uint2(a1[ai],a1[ai+1]) + 0x00808080u;
+            // Balanced radix-256 gives |digit| <= 128. Each diagonal contains at most 5 * 128 products, exact in FP32.
+            for (uint d = 0; d < 4; ++d) {
+                simdgroup_half8x8 left;
+                left.thread_elements()[0] = lpn_digit(av.x,d);
+                left.thread_elements()[1] = lpn_digit(av.y,d);
+                simdgroup_multiply_accumulate(diag[d],left,wt,diag[d]);
+            }
+            if (!wonly) {
+                uint2 pv = uint2(pl[ai],pl[ai+1]) + 0x00808080u;
+                uint fi = (z + fm) * args.N + col;
+                uint2 fv = uint2(fr[fi],fr[fi+1]) + 0x00808080u;
+                simdgroup_half8x8 right[4];
+                for (uint v = 0; v < 4; ++v) {
+                    right[v].thread_elements()[0] = lpn_digit(fv.x,v);
+                    right[v].thread_elements()[1] = lpn_digit(fv.y,v);
+                }
+                for (uint u = 0; u < 4; ++u) {
+                    simdgroup_half8x8 left;
+                    left.thread_elements()[0] = lpn_digit(pv.x,u);
+                    left.thread_elements()[1] = lpn_digit(pv.y,u);
+                    for (uint v = 0; v < 4; ++v) simdgroup_multiply_accumulate(diag[u+v],left,right[v],diag[u+v]);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint e = 0; e < 2; ++e) {
+            long total = long(0x7fffffff) << 24;
+            for (uint d = 0; d < 7; ++d) total += long(diag[d].thread_elements()[e]) * (1l << ((8*d)%31));
+            uint v = lpn_fold(ulong(total));
+            c[e] = lpn_fold(ulong(c[e]) + v);
+            tile[(row%16)*16 + col%16 + e] = v;
+        }
+        if (args.flags & DPW_F_HASH) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0) {
+                ulong ticket = lpn_ticket(mid,tile,group.y,l,group.x,ushort(lane));
+                winners += ticket < args.target;
+                if (ticket < best) { best = ticket; best_l = l; }
+            }
+        }
+    }
+    if (row < uint(args.n_out)) {
+        out[row * args.N + col] = c[0];
+        out[row * args.N + col + 1] = c[1];
+    }
+    if (tid == 0) stats[group.y * (args.N / 16) + group.x] = {best,winners,(args.flags & DPW_F_HASH) ? kt : 0u,
+        best_l,(group.y % 8) * 8 + group.x % 8,0,0};
+}
 #endif

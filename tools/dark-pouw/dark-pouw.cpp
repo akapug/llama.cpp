@@ -1,6 +1,10 @@
 #include "dark-pouw.h"
 
 #include "ggml.h"
+#ifdef DPW_HAVE_GPU
+#include "dark-pouw-gpu.h"
+#endif
+#include <stdexcept>
 
 #include <algorithm>
 #include <atomic>
@@ -4529,6 +4533,656 @@ std::string hex(const uint8_t * d, size_t n) {
         s += hx[d[i] & 15];
     }
     return s;
+}
+
+namespace {
+
+uint32_t red31(uint64_t v) {
+    v = (v & M31) + (v >> 31);
+    v = (v & M31) + (v >> 31);
+    return static_cast<uint32_t>(v >= M31 ? v - M31 : v);
+}
+
+uint32_t signed31(int64_t v) {
+    const uint32_t r = red31(v < 0 ? -uint64_t(v) : uint64_t(v));
+    return v < 0 && r ? M31 - r : r;
+}
+
+uint32_t add31(uint32_t a, uint32_t b) {
+    const uint32_t v = a + b;
+    return v >= M31 ? v - M31 : v;
+}
+
+uint32_t sub31(uint32_t a, uint32_t b) { return a >= b ? a - b : M31 - b + a; }
+
+int rank31(std::vector<uint32_t> a, int r) {
+    int rank = 0;
+    for (int j = 0; j < r; ++j) {
+        int pivot = rank;
+        while (pivot < r && !a[pivot * r + j]) ++pivot;
+        if (pivot == r) continue;
+        for (int c = j; c < r; ++c) std::swap(a[pivot * r + c], a[rank * r + c]);
+        uint32_t base = a[rank * r + j], inv = 1;
+        for (uint32_t e = M31 - 2; e; e >>= 1) {
+            if (e & 1) inv = red31(uint64_t(inv) * base);
+            base = red31(uint64_t(base) * base);
+        }
+        for (int i = rank + 1; i < r; ++i) {
+            const uint32_t f = red31(uint64_t(a[i * r + j]) * inv);
+            for (int c = j + 1; c < r; ++c) a[i * r + c] = sub31(a[i * r + c], red31(uint64_t(f) * a[rank * r + c]));
+        }
+        ++rank;
+    }
+    return rank;
+}
+
+bool admissible31(const std::vector<uint32_t> & w) {
+    if (rank31(w, R) < R - RANK_SLACK) return false;
+    constexpr int side = R / 4;
+    std::vector<uint32_t> part(side * side), unfold(16 * 16);
+    for (int a = 0; a < 4; ++a) {
+        for (int b = 0; b < 4; ++b) {
+            for (int i = 0; i < side; ++i) {
+                std::copy_n(&w[(a * side + i) * R + b * side], side, &part[i * side]);
+            }
+            if (a != b && rank31(part, side) < MIN_OFFDIAG_SUB_RANK) return false;
+            for (int i = 0; i < 4; ++i) {
+                std::copy_n(&part[i * side], 4, &unfold[(a * 4 + b) * 16 + i * 4]);
+            }
+        }
+    }
+    return rank31(unfold, 16) >= KRON_MIN_RANK;
+}
+
+std::vector<uint32_t> noise31(const header & h, kind which, int idx) {
+    std::vector<uint32_t> v(R * R);
+    const uint8_t tag = which;
+    for (uint32_t attempt = 0;; ++attempt) {
+        auto stream = ts(ds::NOISE)
+                          .absorb("lpn-pouw/noise/v1", 17)
+                          .absorb(h.sigma.data(), 32)
+                          .absorb_u64(h.eta)
+                          .absorb(h.root.data(), 32)
+                          .absorb(&tag, 1)
+                          .absorb_u32(idx)
+                          .absorb_u32(attempt)
+                          .reader();
+        for (auto & e : v) e = stream.next_below(M31);
+        if ((which != ER && which != FL) || rank31(v, R) == R) return v;
+    }
+}
+
+// A split at bit 16 lets each sum span up to 32768 products in uint64_t.
+void product31(const uint32_t * a, int64_t lda, const uint32_t * b, int64_t ldb, int depth, uint32_t * out, int cols) {
+    constexpr int lanes = 16;
+    GGML_ASSERT(cols % lanes == 0 && depth <= 32768);
+    for (int j = 0; j < cols; j += lanes) {
+        uint64_t lo[lanes] = {}, hi[lanes] = {};
+        for (int z = 0; z < depth; ++z) {
+            uint32_t x = a[z * lda];
+            for (int c = 0; c < lanes; ++c) {
+                uint32_t y = b[z * ldb + j + c];
+                lo[c] += uint64_t(x & 65535) * y;
+                hi[c] += uint64_t(x >> 16) * y;
+            }
+        }
+        for (int c = 0; c < lanes; ++c) out[j + c] = red31(lo[c] + (uint64_t(red31(hi[c])) << 16));
+    }
+}
+
+uint32_t dot31(const uint32_t * a, const uint32_t * b, int64_t n) {
+    uint64_t sum = 0;
+    for (int64_t i = 0; i < n; ++i) sum += red31(uint64_t(a[i]) * b[i]);
+    return red31(sum);
+}
+
+digest job_root31(const digest & a, const registered_ptq1_weight & w, int64_t m) {
+    return ts(ds::NODE)
+        .absorb("lpn-pouw/job-root/v1", 20)
+        .absorb(a.data(), 32)
+        .absorb(w.root.data(), 32)
+        .absorb_u32(m)
+        .absorb_u32(w.k)
+        .absorb_u32(w.n)
+        .absorb_u32(R)
+        .digest_out();
+}
+
+digest strip_hash31(int bi, int bl, uint8_t su, const uint32_t * src, int64_t stride) {
+    ts h(ds::LEAF);
+    h.absorb("LA", 2).absorb(&su, 1).absorb_u32(bi).absorb_u32(bl);
+    for (int row = 0; row < SUB; ++row) h.absorb(src + row * stride, R * sizeof(uint32_t));
+    return h.digest_out();
+}
+
+void prefix31(const header & h, uint8_t pre[RATE]) {
+    h.rate_prefix(pre);
+    memset(pre + 72, 0, RATE - 72);
+    memcpy(pre + 72, "LPN-POUW-V1", 11);
+}
+
+uint64_t ticket31(const header & h, const mine_stats & at, const uint32_t * tile, int stride) {
+    uint8_t pre[RATE], meta[10] = {};
+    prefix31(h, pre);
+    memcpy(meta + 2, &at.bi, 2);
+    memcpy(meta + 4, &at.bl, 2);
+    memcpy(meta + 6, &at.bj, 2);
+    meta[8] = at.su;
+    meta[9] = at.sv;
+    ts hash(ds::TICKET);
+    hash.absorb(pre, RATE).absorb(meta, sizeof(meta));
+    for (int i = 0; i < SUB; ++i) hash.absorb(tile + i * stride, SUB * sizeof(uint32_t));
+    uint64_t value;
+    memcpy(&value, hash.digest_out().data(), 8);
+    return value;
+}
+
+} // namespace
+
+bool lpn_shape(int64_t m, int64_t k, int64_t n) {
+    return m > 0 && k > 0 && n > 0 && m % SUB == 0 && k % R == 0 && n % R == 0 && m <= 65535 * R && k / R <= 65535 && n / R <= 65535 &&
+           m * k <= UINT32_MAX && m * n <= UINT32_MAX && n * (k / R) * PTQ1_BLOCK_BYTES <= UINT32_MAX;
+}
+
+void lpn_midstate(const header & h, uint64_t mid[25]) {
+    uint8_t pre[RATE];
+    prefix31(h, pre);
+    memset(mid, 0, 25 * sizeof(uint64_t));
+    memcpy(mid, pre, RATE);
+    keccak_p12(mid);
+}
+
+void lpn_job::commit(header & h, const registered_ptq1_weight & weight) {
+    GGML_ASSERT(lpn_shape(m, k, n) && weight.k == k && weight.n == n && a.size() == size_t(m * k));
+    const int64_t kt = k / R;
+    std::vector<digest> leaves(m / SUB * kt);
+    parallel_for(leaves.size(), [&](int64_t idx) {
+        int bi = idx / (kt * (R / SUB));
+        int ns = strips_in_tile(m, bi);
+        int rem = idx % (kt * (R / SUB));
+        int bl = rem / ns, su = rem % ns;
+        leaves[idx] = strip_hash31(bi, bl, su, &a[(bi * R + su * SUB) * k + bl * R], k);
+    });
+    a_tree.build(std::move(leaves));
+    h.root = job_root31(a_tree.root(), weight, m);
+}
+
+lpn_operands lpn_prepare(const lpn_job & job, const header & h) {
+    const auto m = job.m, k = job.k, n = job.n;
+    GGML_ASSERT(lpn_shape(m, k, n) && job.a.size() == size_t(m * k));
+    std::vector<uint32_t> el(row_tiles(m) * R * R);
+    parallel_for(row_tiles(m), [&](int64_t i) {
+        auto b = noise31(h, EL, i);
+        std::copy(b.begin(), b.end(), el.begin() + i * R * R);
+    });
+    lpn_operands op;
+    op.a1.resize(m * k);
+    op.pl.resize(m * k);
+    op.fr.resize(R * n);
+    parallel_for(k / R + n / R, [&](int64_t l) {
+        if (l >= k / R) {
+            int j = l - k / R;
+            auto fr = noise31(h, FR, j);
+            for (int z = 0; z < R; ++z) std::copy_n(&fr[z * R], R, &op.fr[z * n + j * R]);
+            return;
+        }
+        auto er = noise31(h, ER, l), fl = noise31(h, FL, l);
+        for (int64_t i = 0; i < m; ++i) {
+            const int64_t off = i * k + l * R;
+            product31(&el[i * R], 1, er.data(), R, R, &op.a1[off], R);
+            for (int z = 0; z < R; ++z) op.a1[off + z] = add31(op.a1[off + z], job.a[off + z]);
+            product31(&op.a1[off], 1, fl.data(), R, R, &op.pl[off], R);
+        }
+    });
+    return op;
+}
+
+void lpn_mine_cpu(const lpn_job & job, const header & h, const tern_weight & w, const lpn_operands & op, uint64_t target,
+                  std::vector<uint32_t> & c, mine_stats & st) {
+    const auto m = job.m, k = w.k, n = w.n;
+    c.assign(m * n, 0);
+    std::vector<mine_stats> stats(m / SUB * (n / R));
+    parallel_for(stats.size(), [&](int64_t idx) {
+        const int i = idx / (n / R), j = idx % (n / R);
+        uint32_t tile[SUB * R];
+        auto & best = stats[idx];
+        for (int l = 0; l < k / R; ++l) {
+            for (int u = 0; u < SUB; ++u) product31(&op.pl[(i * SUB + u) * k + l * R], 1, &op.fr[j * R], n, R, &tile[u * R], R);
+            for (int v = 0; v < R; ++v) {
+                int8_t wt[R];
+                w.decode_block(j * R + v, l, wt);
+                for (int u = 0; u < SUB; ++u) {
+                    int64_t sum = 0;
+                    const auto * a1 = &op.a1[(i * SUB + u) * k + l * R];
+                    for (int z = 0; z < R; ++z) sum += int64_t(a1[z]) * wt[z];
+                    auto & e = tile[u * R + v];
+                    e = add31(e, signed31(sum));
+                    auto & ce = c[(i * SUB + u) * n + j * R + v];
+                    ce = add31(ce, e);
+                }
+            }
+            for (int sv = 0; sv < R / SUB; ++sv) {
+                mine_stats one;
+                one.bi = i / (R / SUB);
+                one.su = i % (R / SUB);
+                one.bl = l;
+                one.bj = j;
+                one.sv = sv;
+                one.best = ticket31(h, one, tile + sv * SUB, R);
+                one.winners = one.best < target;
+                one.subtiles = 1;
+                best.merge(one);
+            }
+        }
+    });
+    st = {};
+    for (const auto & tile : stats) st.merge(tile);
+}
+
+void lpn_denoise(const lpn_job & job, const tern_weight & w, const lpn_operands & op, int64_t rows, std::vector<uint32_t> & c,
+                 const lpn_gemm_fn & gpu) {
+    const auto k = w.k, n = w.n;
+    GGML_ASSERT(rows > 0 && rows <= job.m && c.size() >= size_t(rows * n));
+    const int64_t m = (rows + SUB - 1) / SUB * SUB;
+    std::vector<uint32_t> d(m * k), dw;
+    for (int64_t i = 0; i < rows * k; ++i) d[i] = sub31(op.a1[i], job.a[i]);
+    if (gpu) {
+        gpu(d.data(), m, rows, dw);
+    } else {
+        dw.resize(rows * n);
+        parallel_for(n, [&](int64_t j) {
+            std::vector<int8_t> col(k);
+            for (int l = 0; l < k / R; ++l) w.decode_block(j, l, &col[l * R]);
+            for (int64_t i = 0; i < rows; ++i) {
+                int64_t sum = 0;
+                for (int64_t z = 0; z < k; ++z) sum += int64_t(d[i * k + z]) * col[z];
+                dw[i * n + j] = signed31(sum);
+            }
+        });
+    }
+    c.resize(rows * n);
+    parallel_for(rows, [&](int64_t i) {
+        uint32_t s[R] = {};
+        for (int l = 0; l < k / R; ++l) {
+            for (int z = 0; z < R; ++z) s[z] = add31(s[z], op.pl[i * k + l * R + z]);
+        }
+        for (int j = 0; j < n; j += R) {
+            uint32_t corr[R];
+            product31(s, 1, &op.fr[j], n, R, corr, R);
+            for (int z = 0; z < R; ++z) c[i * n + j + z] = sub31(sub31(c[i * n + j + z], dw[i * n + j + z]), corr[z]);
+        }
+    });
+}
+
+namespace {
+std::vector<uint32_t> opened_block31(const ptq1_weight_opening & opening) {
+    std::vector<uint32_t> w(R * R);
+    for (int v = 0; v < R; ++v) {
+        int8_t tr[R];
+        ptq1_0_decode_trits(&opening.blocks[v * PTQ1_BLOCK_BYTES], tr);
+        for (int z = 0; z < R; ++z) w[z * R + v] = signed31(tr[z] * opening.q[v]);
+    }
+    return w;
+}
+
+std::array<uint32_t, SUB * SUB> opened_tile31(const header & h, const lpn_proof & pf, const std::vector<uint32_t> & w) {
+    const auto & at = pf.at;
+    auto el = noise31(h, EL, at.bi), er = noise31(h, ER, at.bl), fl = noise31(h, FL, at.bl), fr = noise31(h, FR, at.bj);
+    uint32_t b[R * SUB];
+    for (int z = 0; z < R; ++z) {
+        product31(&fl[z * R], 1, &fr[at.sv * SUB], R, R, &b[z * SUB], SUB);
+        for (int v = 0; v < SUB; ++v) b[z * SUB + v] = add31(b[z * SUB + v], w[z * R + at.sv * SUB + v]);
+    }
+    std::array<uint32_t, SUB * SUB> tile;
+    for (int u = 0; u < SUB; ++u) {
+        uint32_t a[R];
+        product31(&el[(at.su * SUB + u) * R], 1, er.data(), R, R, a, R);
+        for (int z = 0; z < R; ++z) a[z] = add31(a[z], pf.strip[u * R + z]);
+        product31(a, 1, b, SUB, R, &tile[u * SUB], SUB);
+    }
+    return tile;
+}
+} // namespace
+
+lpn_proof lpn_open(const lpn_job & job, const header & h, const tern_weight & w, const merkle & tree, const mine_stats & at) {
+    if (!lpn_shape(job.m, job.k, job.n) || job.a.size() != size_t(job.m * job.k) || w.k != job.k || w.n != job.n || at.bi >= row_tiles(job.m) ||
+        at.bl >= job.k / R || at.bj >= job.n / R || at.su >= strips_in_tile(job.m, at.bi) || at.sv >= R / SUB) {
+        throw std::invalid_argument("invalid LPN tile coordinates");
+    }
+    lpn_proof pf;
+    pf.at = at;
+    pf.a_root = job.a_tree.root();
+    pf.path = job.a_tree.path(act_leaf_index(job.m, job.k, 0, at.bi, at.bl, at.su));
+    pf.strip.resize(SUB * R);
+    for (int i = 0; i < SUB; ++i) std::copy_n(&job.a[(at.bi * R + at.su * SUB + i) * job.k + at.bl * R], R, &pf.strip[i * R]);
+    tile_proof loc{};
+    loc.l = at.bl;
+    loc.j = at.bj;
+    pf.weight = open_weight_block_ptq1(tree, w, loc);
+    pf.tile = opened_tile31(h, pf, opened_block31(pf.weight));
+    return pf;
+}
+
+bool lpn_verify(const header & h, int64_t m, const registered_ptq1_weight & w, const lpn_proof & pf, uint64_t target) {
+    const auto & at = pf.at;
+    if (!lpn_shape(m, w.k, w.n) || at.bi >= row_tiles(m) || at.bl >= w.k / R || at.bj >= w.n / R || at.su >= strips_in_tile(m, at.bi) ||
+        at.sv >= R / SUB || pf.weight.blocks.size() != R * PTQ1_BLOCK_BYTES || pf.weight.q.size() != R || pf.strip.size() != SUB * R ||
+        job_root31(pf.a_root, w, m) != h.root)
+        return false;
+    for (auto e : pf.strip)
+        if (e >= M31) return false;
+    const uint64_t ticket = ticket31(h, at, pf.tile.data(), SUB);
+    if (ticket != at.best || ticket >= target) return false;
+    auto depth = [](size_t leaves) {
+        size_t d = 0;
+        for (size_t n = 1; n < leaves; n *= 2) ++d;
+        return d;
+    };
+    if (pf.path.size() != depth(m / SUB * (w.k / R)) || pf.weight.path.size() != depth(w.k / R * (w.n / R))) return false;
+    if (!merkle_verify(pf.a_root, strip_hash31(at.bi, at.bl, at.su, pf.strip.data(), R), act_leaf_index(m, w.k, 0, at.bi, at.bl, at.su),
+                       pf.path))
+        return false;
+    if (!merkle_verify(w.root, ptq1_block_leaf_hash(at.bl, at.bj, pf.weight.blocks.data(), pf.weight.q.data()), at.bl * (w.n / R) + at.bj,
+                       pf.weight.path))
+        return false;
+    auto block = opened_block31(pf.weight);
+    return admissible31(block) && pf.tile == opened_tile31(h, pf, block);
+}
+
+lpn_result lpn_solve(const lpn_job & job, const header & h, const tern_weight & w, const lpn_operands & op, int64_t rows, uint64_t target,
+                     gpu_ctx * g, gpu_weight * gw) {
+    lpn_result out;
+    lpn_gemm_fn denoise;
+    const double start = now_ms();
+#ifdef DPW_HAVE_GPU
+    if (g) {
+        gpu_run timing;
+        std::string err;
+        if (!gpu_lpn_mine(g, gw, job.m, job.k, job.n, h, op.a1.data(), op.pl.data(), op.fr.data(), target, GPU_HASH, rows, out.y, out.stats,
+                          timing, err))
+            throw std::runtime_error(err);
+        out.kernel_ms = timing.gpu_ms;
+        denoise = [&](const uint32_t * d, int64_t m, int64_t t, std::vector<uint32_t> & dw) {
+            gpu_run run;
+            mine_stats ignored;
+            std::string why;
+            if (!gpu_lpn_mine(g, gw, m, job.k, job.n, h, d, nullptr, nullptr, 0, GPU_WONLY, t, dw, ignored, run, why)) {
+                throw std::runtime_error(why);
+            }
+        };
+    } else
+#endif
+    {
+        (void)g;
+        (void)gw;
+        lpn_mine_cpu(job, h, w, op, target, out.y, out.stats);
+    }
+    out.mine_ms = now_ms() - start;
+    const double t0 = now_ms();
+    lpn_denoise(job, w, op, rows, out.y, denoise);
+    out.denoise_ms = now_ms() - t0;
+    return out;
+}
+
+lpn_profile lpn_parameters(int64_t k, security_level sec) {
+    if (k <= 2 * LPN_DIM || k > 65535 * R || k % R) throw std::invalid_argument("LPN requires a tiled K > 2048");
+    lpn_profile p;
+    double log_choose = 0, acc = -INFINITY;
+    for (int w = 1; w <= k; ++w) {
+        log_choose += std::log2(double(k - w + 1) / w);
+        const double term = log_choose + (w - 1) * std::log2(double(M31 - 1)) - LPN_DIM * std::log2(double(M31));
+        acc = std::max(acc, term) + std::log2(1 + std::exp2(-std::abs(acc - term)));
+        if (acc > -40) {
+            p.dual_weight = w;
+            break;
+        }
+    }
+    const double floor = sec == security_level::standard_128 ? 130 : 85;
+    while (p.dual_bits < floor || p.prange_bits < floor) {
+        const auto left = k - p.errors++;
+        p.dual_bits -= std::log2(double(left - p.dual_weight) / left);
+        p.prange_bits -= std::log2(double(left - LPN_DIM) / left);
+    }
+    return p;
+}
+
+lpn_basis::lpn_basis(int64_t width, const digest & seed) : k(width) {
+    if (!lpn_shape(SUB, k, R) || k <= 2 * LPN_DIM) throw std::invalid_argument("invalid LPN basis dimension");
+    lt.resize(LPN_DIM * k);
+    parallel_for(LPN_DIM, [&](int64_t i) {
+        auto st = ts(ds::KEYGEN).absorb(seed.data(), 32).absorb("lpn_mask/L", 10).absorb_u32(k).absorb_u32(LPN_DIM).absorb_u32(i).reader();
+        for (int z = 0; z < k; ++z) lt[i * k + z] = st.next_below(M31);
+    });
+}
+
+namespace {
+field_stream lpn_stream(const digest & key, const char * label, uint64_t sequence, uint32_t row, uint32_t party) {
+    return ts(ds::NOISE).absorb(key.data(), 32).absorb(label, strlen(label)).absorb_u64(sequence).absorb_u32(row).absorb_u32(party).reader();
+}
+
+struct lpn_error {
+    int block, byte, digit;
+    uint32_t value;
+};
+
+// The dealer supplies Boolean Beaver triples to the other two custodians.
+// Only those two open the differences from the random triple.
+using xor_pair = std::array<uint32_t, 2>;
+xor_pair and_shared(xor_pair x, xor_pair y, field_stream & random) {
+    uint64_t r = random.next_u64();
+    uint32_t a = uint32_t(r), b = uint32_t(r >> 32);
+    r = random.next_u64();
+    uint32_t a0 = uint32_t(r), b0 = uint32_t(r >> 32), c0 = uint32_t(random.next_u64());
+    const uint32_t d = (x[0] ^ a0) ^ (x[1] ^ (a ^ a0));
+    const uint32_t e = (y[0] ^ b0) ^ (y[1] ^ (b ^ b0));
+    return {c0 ^ (d & b0) ^ (e & a0) ^ (d & e), (c0 ^ (a & b)) ^ (d & (b ^ b0)) ^ (e & (a ^ a0))};
+}
+
+// Centered M31 to F_p61. The dealer knows r. Only the evaluators open d = x + half + r (mod M31).
+// Their private comparison [r > d] supplies the wrap bit in x = d - r + M31 [r > d] - half.
+std::array<uint64_t, 3> lift_shared31(const std::array<uint32_t, 3> & x, int dealer, field_stream & rnd) {
+    const int a = (dealer + 1) % 3, b = (dealer + 2) % 3;
+    const uint32_t r = rnd.next_below(M31);
+    std::array<uint32_t, 3> pad;
+    pad[a] = rnd.next_below(M31);
+    pad[b] = rnd.next_below(M31);
+    pad[dealer] = sub31(sub31(r, pad[a]), pad[b]);
+    uint32_t d = M31 / 2;
+    for (int c = 0; c < 3; ++c) d = add31(d, add31(x[c], pad[c]));
+    const uint32_t r0 = uint32_t(rnd.next_u64());
+    xor_pair generate{r0 & ~d, (r ^ r0) & ~d}, propagate{~(r0 ^ d), r ^ r0};
+    for (int shift = 1; shift <= 16; shift *= 2) {
+        auto carries = and_shared(propagate, {generate[0] << shift, generate[1] << shift}, rnd);
+        generate[0] ^= carries[0];
+        generate[1] ^= carries[1];
+        if (shift < 16) propagate = and_shared(propagate, {propagate[0] << shift, propagate[1] << shift}, rnd);
+    }
+    const uint32_t bit = rnd.next_u64() & 1, bit0 = rnd.next_u64() & 1;
+    uint32_t opened = (((generate[0] >> 30) & 1) ^ bit0) ^ (((generate[1] >> 30) & 1) ^ (bit ^ bit0));
+    uint64_t ba = rnd.next_below(P61_PRIME), bb = sub_p61(bit, ba);
+    if (opened) {
+        ba = sub_p61(1, ba);
+        bb = sub_p61(0, bb);
+    }
+    const uint64_t ra = rnd.next_below(P61_PRIME), rb = sub_p61(r, ra);
+    std::array<uint64_t, 3> out;
+    out[a] = sub_p61(add_p61(d, reduce_p61_u128((unsigned __int128)M31 * ba)), add_p61(M31 / 2, ra));
+    out[b] = sub_p61(reduce_p61_u128((unsigned __int128)M31 * bb), rb);
+    out[dealer] = rnd.next_below(P61_PRIME);
+    out[a] = sub_p61(out[a], out[dealer]);
+    return out;
+}
+} // namespace
+
+lpn_weight::lpn_weight(const tern_weight & w, security_level sec, const lpn_basis & pub, const digest & seed, const hint_gemm_fn & gpu)
+    : k(w.k), n(w.n), profile(lpn_parameters(w.k, sec)), basis(pub), weight(w) {
+    if (k != pub.k || !lpn_shape(SUB, k, n) || !w.blocks || (!w.q.empty() && w.q.size() != size_t(n * (k / R))) ||
+        std::find(w.q.begin(), w.q.end(), INT8_MIN) != w.q.end())
+        throw std::invalid_argument("invalid LPN weight");
+    auto meta = compute_weight_meta(w);
+    output_bound = 128 * meta.col_l1_max;
+    if (2 * output_bound >= M31) throw std::invalid_argument("LPN centered product may wrap");
+    binding = ts(ds::KEYGEN).absorb(seed.data(), 32).absorb(meta.w_digest.data(), 32).digest_out();
+    auto derive = [&](const char * label, uint32_t party) {
+        return ts(ds::KEYGEN).absorb(seed.data(), 32).absorb(binding.data(), 32).absorb(label, strlen(label)).absorb_u32(party).digest_out();
+    };
+    input_seed = derive("lpn/input", 0);
+    lift_seed = derive("lpn/lift", 0);
+    for (int p = 0; p < 3; ++p) {
+        custodian_seed[p] = derive("lpn/custodian", p);
+        pair_seed[p] = derive("lpn/pair", p);
+    }
+    ltw.resize(LPN_DIM * n);
+    std::vector<int8_t> wi8;
+    if (!gpu) tern_weight_decode_all(w, wi8);
+    for (int base = 0; base < LPN_DIM; base += 32) {
+        std::vector<int8_t> limb(32 * k);
+        for (int shift = 0; shift < 31; shift += 7) {
+            for (int64_t j = 0; j < 32 * k; ++j) limb[j] = (basis.lt[base * k + j] >> shift) & 127;
+            std::vector<int32_t> acc;
+            if (gpu) {
+                if (!gpu(limb.data(), 32, acc) || acc.size() != size_t(32 * n)) throw std::runtime_error("GPU LPN hint product failed");
+            } else {
+                acc.resize(32 * n);
+                gemm_i8_tn(limb.data(), k, wi8.data(), k, 32, n, k, acc.data(), n);
+            }
+            const int64_t scale = int64_t(1) << shift;
+            for (int64_t j = 0; j < 32 * n; ++j) ltw[base * n + j] = add31(ltw[base * n + j], signed31(acc[j] * scale));
+        }
+    }
+    for (int p = 0; p < 3; ++p) {
+        probe[p].resize(4 * n);
+        wprobe[p].resize(4 * k);
+        auto st = lpn_stream(pair_seed[p], "lpn/pair/probes", 0, 0, p);
+        for (auto & v : probe[p]) v = st.next_below(M31);
+    }
+    parallel_for(k / R, [&](int64_t l) {
+        int64_t sums[3][4][R] = {};
+        for (int j = 0; j < n; ++j) {
+            int8_t tr[R];
+            w.decode_block(j, l, tr);
+            for (int p = 0; p < 3; ++p)
+                for (int z = 0; z < 4; ++z) {
+                    const int64_t r = probe[p][z * n + j];
+                    for (int i = 0; i < R; ++i) sums[p][z][i] += tr[i] * r;
+                }
+        }
+        for (int p = 0; p < 3; ++p)
+            for (int z = 0; z < 4; ++z)
+                for (int i = 0; i < R; ++i) wprobe[p][z * k + l * R + i] = signed31(sums[p][z][i]);
+    });
+}
+
+lpn_batch lpn_weight::mask(const int32_t * x, int64_t rows) {
+    if (!x || rows <= 0 || rows > 65535 * R || !lpn_shape((rows + SUB - 1) / SUB * SUB, k, n) || pending || retired || sequence == UINT64_MAX)
+        throw std::invalid_argument("invalid or retired LPN batch");
+    for (int64_t i = 0; i < rows * k; ++i)
+        if (x[i] < -128 || x[i] > 127) throw std::invalid_argument("LPN input outside int8");
+    lpn_batch batch;
+    batch.id = ++sequence;
+    batch.binding = binding;
+    batch.owner = this;
+    batch.masked.assign(rows * k, 0);
+    for (auto & v : batch.correction) v.resize(rows * n);
+    for (auto & v : batch.dots) v.assign(rows * 4, 0);
+    for (int c = 0; c < 3; ++c) {
+        std::vector<uint32_t> h(rows * LPN_DIM);
+        std::vector<std::vector<lpn_error>> errors(rows);
+        parallel_for(rows, [&](int64_t i) {
+            auto st = lpn_stream(custodian_seed[c], "lpn/custodian/mask", sequence, i, c);
+            for (int z = 0; z < LPN_DIM; ++z) h[i * LPN_DIM + z] = st.next_below(M31);
+            std::vector<bool> seen(k);
+            auto & sparse = errors[i];
+            std::vector<uint32_t> msg(k);
+            product31(&h[i * LPN_DIM], 1, basis.lt.data(), k, LPN_DIM, msg.data(), k);
+            while (sparse.size() < size_t(profile.errors)) {
+                int pos = st.next_below(k);
+                if (seen[pos]) continue;
+                seen[pos] = true;
+                uint32_t v = 1 + st.next_below(M31 - 1);
+                msg[pos] = add31(msg[pos], v);
+                int e = pos % R;
+                int byte = e < 80 ? e % 16 : e < 120 ? 16 + (e - 80) % 8 : 24 + e % 2;
+                int digit = e < 80 ? e / 16 : e < 120 ? (e - 80) / 8 : (e - 120) / 2;
+                sparse.push_back({pos / R, byte, digit, v});
+            }
+            auto s1 = lpn_stream(input_seed, "lpn/input/share", sequence, i, 1);
+            auto s2 = lpn_stream(input_seed, "lpn/input/share", sequence, i, 2);
+            for (int z = 0; z < k; ++z) {
+                uint32_t share;
+                if (c == 0)
+                    share = sub31(sub31(signed31(x[i * k + z]), s1.next_below(M31)), s2.next_below(M31));
+                else
+                    share = (c == 1 ? s1 : s2).next_below(M31);
+                msg[z] = add31(msg[z], share);
+                batch.masked[i * k + z] = add31(batch.masked[i * k + z], msg[z]);
+            }
+            for (int p = 0; p < 3; ++p)
+                for (int z = 0; z < 4; ++z) {
+                    auto & v = batch.dots[p][4 * i + z];
+                    v = add31(v, dot31(msg.data(), &wprobe[p][z * k], k));
+                }
+        });
+        parallel_for(rows * (n / R), [&](int64_t task) {
+            const int i = task / (n / R), j0 = task % (n / R) * R;
+            auto * corr = &batch.correction[c][i * n + j0];
+            product31(&h[i * LPN_DIM], 1, &ltw[j0], n, LPN_DIM, corr, R);
+            for (int v = 0; v < R; ++v) {
+                int64_t sum = 0;
+                size_t base = size_t(j0 + v) * (k / R);
+                for (const auto & e : errors[i]) {
+                    size_t block = base + e.block;
+                    const int tr = g_trits.t[weight.blocks[block * PTQ1_BLOCK_BYTES + e.byte]][e.digit];
+                    sum += int64_t(e.value) * tr * (weight.q.empty() ? 1 : weight.q[block]);
+                }
+                corr[v] = add31(corr[v], signed31(sum));
+            }
+        });
+    }
+    pending = true;
+    return batch;
+}
+
+bool lpn_weight::settle(lpn_batch && batch, const std::vector<uint32_t> & y, cmlwe_shares * sealed, std::vector<int64_t> * clear) {
+    if (!pending || retired || batch.owner != this || batch.binding != binding || batch.id != sequence) return false;
+    pending = false;
+    const auto count = batch.correction[0].size();
+    if (!count || count % n || y.size() != count || std::any_of(y.begin(), y.end(), [](uint32_t v) { return v >= M31; })) {
+        retired = true;
+        return false;
+    }
+    const int64_t rows = count / n;
+    for (int p = 0; p < 3; ++p)
+        for (int z = 0; z < 4; ++z) {
+            for (int64_t i = 0; i < rows; ++i) {
+                if (dot31(&y[i * n], &probe[p][z * n], n) != batch.dots[p][4 * i + z]) {
+                    retired = true;
+                    return false;
+                }
+            }
+        }
+    if (sealed)
+        for (auto & v : sealed->z) v.resize(count);
+    if (clear) clear->resize(count);
+    parallel_for((count + 63) / 64, [&](int64_t blk) {
+        auto mask12 = lpn_stream(pair_seed[1], "lpn/pair12/output", sequence, blk, 1);
+        auto lift = lpn_stream(lift_seed, "lpn/field-conversion", sequence, blk, 0);
+        for (size_t i = blk * 64; i < std::min(count, size_t(blk + 1) * 64); ++i) {
+            const uint32_t mask = mask12.next_below(M31);
+            const uint32_t y0 = add31(y[i], mask);
+            const std::array<uint32_t, 3> sh{sub31(y0, batch.correction[0][i]), sub31(sub31(0, mask), batch.correction[1][i]),
+                                             sub31(0, batch.correction[2][i])};
+            if (sealed) {
+                auto s = lift_shared31(sh, i % 3, lift);
+                for (int p = 0; p < 3; ++p) sealed->z[p][i] = s[p];
+            }
+            if (clear) {
+                const uint32_t v = add31(add31(sh[0], sh[1]), sh[2]);
+                (*clear)[i] = v > M31 / 2 ? int64_t(v) - M31 : int64_t(v);
+            }
+        }
+    });
+    return true;
 }
 
 } // namespace dpw

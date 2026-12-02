@@ -1,6 +1,9 @@
 // Cross-check against vectors from the dark-pouw reference crate:
 //   llama-dark-pouw-test M K N <prefix>   reads <prefix>.json and <prefix>.c<t>.bin
 #include "dark-pouw.h"
+#ifdef DPW_HAVE_GPU
+#include "dark-pouw-gpu.h"
+#endif
 #include "ggml.h"
 
 #include <cstdio>
@@ -99,7 +102,210 @@ static int invertibility_vs_reference() {
     return bad == 0 && bad_rk == 0 && singular_seen >= 180 ? 0 : 1;
 }
 
+static int test_lpn(bool require_gpu) {
+    int failures = 0;
+    auto check = [&](bool ok, const char * name) {
+        printf("[%s] %s\n", ok ? "ok" : "FAIL", name);
+        failures += !ok;
+    };
+    gpu_ctx * g = nullptr;
+    std::string err;
+#ifdef DPW_HAVE_GPU
+    if (require_gpu) g = gpu_init(err);
+#endif
+    if (require_gpu && !g) {
+        fprintf(stderr, "LPN GPU unavailable: %s\n", err.c_str());
+        return 1;
+    }
+    constexpr int k = 256, n = 128;
+    tern_weight w;
+    std::vector<uint8_t> blocks(n * (k / R) * 28);
+    for (size_t i = 0; i < blocks.size(); ++i) blocks[i] = uint8_t(i * 71 + i / 13);
+    w.blocks = blocks.data();
+    w.k = k;
+    w.n = n;
+    w.q.resize(n * (k / R));
+    for (size_t i = 0; i < w.q.size(); ++i) w.q[i] = int(i % 255) - 127;
+    merkle wt;
+    auto reg = register_weight_ptq1(w, &wt);
+    gpu_weight * gw = nullptr;
+#ifdef DPW_HAVE_GPU
+    if (g) gw = gpu_weight_upload(g, w);
+#endif
+    for (int m : {16, 32, 64, 128, 144}) {
+        lpn_job job{m, k, n, {}, {}};
+        job.a.resize(m * k);
+        for (size_t i = 0; i < job.a.size(); ++i) job.a[i] = (i * 234567891ull + 1999999999) % M31;
+        header h;
+        h.sigma.fill(0x5a);
+        h.eta = 9;
+        job.commit(h, reg);
+        auto op = lpn_prepare(job, h);
+        std::vector<uint32_t> cpu;
+        mine_stats st;
+        lpn_mine_cpu(job, h, w, op, UINT64_MAX / 4, cpu, st);
+        if (m == 16) {
+            // Reference crate 7117f8d, mine_lpn_cpu, ProductTile and TurboShake256.
+            auto sum = [](const std::vector<uint32_t> & v) {
+                uint64_t h = 14695981039346656037ull;
+                for (uint32_t x : v) h = (h ^ x) * 1099511628211ull;
+                return h;
+            };
+            check(hex(h.root.data(), 32) == "175d6e420e5bfa3bf36c56d7de623d4911ff6111b1217d9936681d4f11fbf32e" &&
+                      sum(op.a1) == 8045276563570041433ull && sum(op.pl) == 14000657443468539649ull && sum(op.fr) == 8256077018445516088ull &&
+                      sum(cpu) == 1423213701532591728ull && st.best == 3476130566246817980ull && st.winners == 1 && st.subtiles == 16 &&
+                      st.bl == 1 && st.sv == 5,
+                  "matches_rust_lpn_mining_vector");
+        }
+#ifdef DPW_HAVE_GPU
+        if (g) {
+            std::vector<uint32_t> gpu;
+            mine_stats got;
+            gpu_run run;
+            bool ok = gpu_lpn_mine(g, gw, m, k, n, h, op.a1.data(), op.pl.data(), op.fr.data(), UINT64_MAX / 4, GPU_HASH, m, gpu, got, run, err);
+            check(ok && gpu == cpu && st.best == got.best && st.winners == got.winners && st.subtiles == got.subtiles && st.bi == got.bi &&
+                      st.bl == got.bl && st.bj == got.bj && st.su == got.su && st.sv == got.sv,
+                  "lpn_gpu_matches_cpu_bit_exact");
+            if (!ok) fprintf(stderr, "%s\n", err.c_str());
+        }
+#endif
+        lpn_denoise(job, w, op, m - 3, cpu);
+#ifdef DPW_HAVE_GPU
+        if (g) {
+            const auto clipped = lpn_solve(job, h, w, op, m - 3, UINT64_MAX / 4, g, gw);
+            check(clipped.y == cpu && clipped.stats.best == st.best, "denoises_clipped_gpu_output_bit_exactly");
+        }
+#endif
+        bool exact = true;
+        for (int j = 0; j < n; ++j) {
+            int8_t col[k];
+            for (int l = 0; l < k / R; ++l) w.decode_block(j, l, col + l * R);
+            for (int row = 0; row < m - 3; ++row) {
+                int64_t acc = 0;
+                for (int z = 0; z < k; ++z) acc += int64_t(job.a[row * k + z]) * col[z];
+                exact &= cpu[row * n + j] == (acc % M31 + M31) % M31;
+            }
+        }
+        check(exact, "denoises_to_exact_masked_product");
+    }
+#ifdef DPW_HAVE_GPU
+    if (gw) gpu_weight_free(gw);
+#endif
+    xs stream{1234567};
+    for (auto & b : blocks) b = uint8_t(stream.next());
+    w.q.assign(n * (k / R), 1);
+    reg = register_weight_ptq1(w, &wt);
+    lpn_job job{SUB, k, n, std::vector<uint32_t>(SUB * k, 0), {}};
+    header h{};
+    job.commit(h, reg);
+    auto op = lpn_prepare(job, h);
+    std::vector<uint32_t> c;
+    mine_stats st;
+    lpn_mine_cpu(job, h, w, op, UINT64_MAX, c, st);
+    auto honest = lpn_open(job, h, w, wt, st);
+    check(lpn_verify(h, SUB, reg, honest, UINT64_MAX), "accepts_registered_lpn_tile");
+    auto tampered = honest;
+    tampered.strip[0] ^= 1;
+    check(!lpn_verify(h, SUB, reg, tampered, UINT64_MAX), "rejects_altered_lpn_activation_opening");
+    tampered = honest;
+    tampered.weight.blocks[0] ^= 1;
+    check(!lpn_verify(h, SUB, reg, tampered, UINT64_MAX), "rejects_altered_lpn_weight_opening");
+    tampered = honest;
+    tampered.at.su = 1;
+    check(!lpn_verify(h, SUB, reg, tampered, UINT64_MAX), "rejects_lpn_coordinate_in_padding");
+    auto zero = w;
+    zero.q.assign(w.q.size(), 0);
+    merkle zero_tree;
+    const auto zero_reg = register_weight_ptq1(zero, &zero_tree);
+    lpn_mine_cpu(job, h, zero, op, UINT64_MAX, c, st);
+    auto forged = lpn_open(job, h, w, wt, st);
+    forged.tile = lpn_open(job, h, zero, zero_tree, st).tile;
+    check(!lpn_verify(h, SUB, reg, forged, UINT64_MAX), "rejects_stacked_h_lpn_cheater");
+    job.commit(h, zero_reg);
+    op = lpn_prepare(job, h);
+    lpn_mine_cpu(job, h, zero, op, UINT64_MAX, c, st);
+    check(!lpn_verify(h, SUB, zero_reg, lpn_open(job, h, zero, zero_tree, st), UINT64_MAX), "rejects_rank_deficient_registered_lpn_weight");
+
+    for (int width : {5120, 6144, 17408}) {
+        auto p = lpn_parameters(width, security_level::standard_128);
+        auto e = lpn_parameters(width, security_level::everyday_80);
+        check(p.errors == (width == 5120   ? 437
+                           : width == 6144 ? 539
+                                           : 1681) &&
+                  p.dual_bits >= 130 && e.dual_bits >= 85 && e.prange_bits >= 85 &&
+                  e.errors == (width == 5120   ? 291
+                               : width == 6144 ? 358
+                                               : 1119),
+              "sparse_weight_meets_profile");
+    }
+    w.k = 2176;
+    blocks.resize(w.n * (w.k / R) * 28);
+    for (auto & b : blocks) b = uint8_t(stream.next());
+    w.blocks = blocks.data();
+    w.q.resize(w.n * (w.k / R));
+    for (auto & q : w.q) q = int(stream.next() % 255) - 127;
+    digest seed{};
+    lpn_basis basis(w.k, seed);
+    hint_gemm_fn hint;
+#ifdef DPW_HAVE_GPU
+    if (g) {
+        gw = gpu_weight_upload(g, w);
+        hint = [&](const int8_t * a, int64_t rows, std::vector<int32_t> & out) { return gpu_int8_gemm(g, gw, a, rows, out, nullptr, err); };
+    }
+#endif
+    lpn_weight key(w, security_level::everyday_80, basis, seed, hint);
+    constexpr int rows = 3;
+    std::vector<int32_t> x(rows * w.k);
+    for (auto & v : x) v = int(stream.next() % 256) - 128;
+    auto batch = key.mask(x.data(), rows);
+    auto expected = [&](const lpn_batch & b, std::vector<uint32_t> & y, std::vector<int64_t> & exact) {
+        y.resize(rows * n);
+        exact.resize(rows * n);
+        std::vector<int8_t> wi;
+        tern_weight_decode_all(w, wi);
+        for (int i = 0; i < rows; ++i)
+            for (int j = 0; j < n; ++j) {
+                int64_t ym = 0, z = 0;
+                for (int c = 0; c < w.k; ++c) {
+                    ym += int64_t(b.masked[i * w.k + c]) * wi[j * w.k + c];
+                    z += x[i * w.k + c] * wi[j * w.k + c];
+                }
+                y[i * n + j] = (ym % M31 + M31) % M31;
+                exact[i * n + j] = z;
+            }
+    };
+    std::vector<uint32_t> y;
+    std::vector<int64_t> exact;
+    expected(batch, y, exact);
+    cmlwe_shares sh;
+    bool ok = key.settle(std::move(batch), y, &sh, nullptr);
+    for (size_t i = 0; ok && i < y.size(); ++i) {
+        uint64_t v = (sh.z[0][i] + sh.z[1][i] + sh.z[2][i]) % P61_PRIME;
+        ok = (v > P61_PRIME / 2 ? int64_t(v) - int64_t(P61_PRIME) : int64_t(v)) == exact[i];
+    }
+    check(ok, "sealed_lpn_shares_reconstruct_exact_signed_product");
+    auto next = key.mask(x.data(), rows);
+    check(batch.masked != next.masked, "fresh_sparse_mask_for_repeated_input");
+    expected(next, y, exact);
+    auto bad = y;
+    bad[0] = (bad[0] + 1) % M31;
+    std::vector<int64_t> clear{42};
+    const auto original_shares = sh.z;
+    check(!key.settle(std::move(next), bad, &sh, &clear) && clear == std::vector<int64_t>{42} && sh.z == original_shares &&
+              !key.settle(std::move(next), y, nullptr, &clear),
+          "rejects_forged_lpn_output_before_unmask");
+#ifdef DPW_HAVE_GPU
+    if (g) {
+        gpu_weight_free(gw);
+        gpu_free(g);
+    }
+#endif
+    return failures ? 1 : 0;
+}
+
 int main(int argc, char ** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--lpn") return test_lpn(false);
+    if (argc == 2 && std::string(argv[1]) == "--lpn-gpu") return test_lpn(true);
     if (argc == 2 && std::string(argv[1]) == "--invertibility") return invertibility_vs_reference();
     if (argc < 5) {
         fprintf(stderr, "usage: %s M K N prefix\n", argv[0]);

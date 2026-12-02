@@ -22,6 +22,7 @@
 #include <fstream>
 #include <random>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -37,7 +38,8 @@ struct loaded_weight {
 // Generates structurally-admissible (block_admissible == true) dense ternary blocks with realistic FP16 group scales.
 static bool make_synthetic_ptq1_0(const std::string & spec, loaded_weight & out) {
     long long k = 0, n = 0;
-    if (sscanf(spec.c_str(), "%lldx%lld", &k, &n) != 2 || k <= 0 || n <= 0 || k % R != 0 || n % R != 0) {
+    char extra;
+    if (sscanf(spec.c_str(), "%lldx%lld%c", &k, &n, &extra) != 2 || !lpn_shape(SUB, k, n)) {
         fprintf(stderr, "bad synthetic shape %s (want KxN multiples of %d)\n", spec.c_str(), R);
         return false;
     }
@@ -122,12 +124,22 @@ static bool load_ptq1_0(const std::string & path, const std::string & name, load
     }
     const int64_t id = gguf_find_tensor(g, name.c_str());
     if (id < 0) {
+        gguf_free(g);
+        ggml_free(meta);
         fprintf(stderr, "tensor %s not found\n", name.c_str());
         return false;
     }
     ggml_tensor * t = ggml_get_tensor(meta, name.c_str());
+    if (!t || t->ne[0] <= 0 || t->ne[1] <= 0 || t->ne[0] % R || t->ne[1] % R || t->ne[2] != 1 || t->ne[3] != 1) {
+        fprintf(stderr, "tensor %s needs a tiled 2D weight\n",name.c_str());
+        gguf_free(g);
+        ggml_free(meta);
+        return false;
+    }
     if (t->type != GGML_TYPE_PTQ1_0) {
         fprintf(stderr, "tensor %s is %s, not ptq1_0\n", name.c_str(), ggml_type_name(t->type));
+        gguf_free(g);
+        ggml_free(meta);
         return false;
     }
     const size_t off = gguf_get_data_offset(g) + gguf_get_tensor_offset(g, id);
@@ -136,7 +148,12 @@ static bool load_ptq1_0(const std::string & path, const std::string & name, load
     out.data.resize(sz);
     std::ifstream f(path, std::ios::binary);
     f.seekg((std::streamoff) off);
-    f.read((char *) out.data.data(), (std::streamsize) sz);
+    if (!f.read((char *) out.data.data(), (std::streamsize) sz)) {
+        fprintf(stderr, "could not read tensor %s\n", name.c_str());
+        gguf_free(g);
+        ggml_free(meta);
+        return false;
+    }
     out.w.k = t->ne[0];
     out.w.n = t->ne[1];
     out.w.blocks = out.data.data();
@@ -196,14 +213,110 @@ static bool same_tiles(const std::vector<mine_stats> & a, const std::vector<mine
     if (a.size() != b.size()) return false;
     for (size_t q = 0; q < a.size(); ++q) {
         if (a[q].best != b[q].best || a[q].winners != b[q].winners || a[q].subtiles != b[q].subtiles ||
-            a[q].bl != b[q].bl || a[q].su != b[q].su || a[q].sv != b[q].sv) {
+            a[q].bi != b[q].bi || a[q].bj != b[q].bj || a[q].bl != b[q].bl || a[q].su != b[q].su || a[q].sv != b[q].sv) {
             return false;
         }
     }
     return true;
 }
 
+static bool bench_lpn(const tern_weight & w, const std::string & name, const std::vector<int64_t> & tokens, int pad, int reps, bool cpu,
+                      gpu_ctx * g, gpu_weight * gw, security_level sec, std::ostream & js, bool & first) {
+    const auto profile = lpn_parameters(w.k, sec);
+    for (int64_t t : tokens) {
+        if (t < 1 || t > 65535 * R || !lpn_shape((t + pad - 1) / pad * pad, w.k, w.n)) throw std::invalid_argument("invalid LPN job dimensions");
+    }
+    digest public_seed{}, private_seed{};
+    private_seed.fill(77);
+    const double setup_start = now_ms();
+    lpn_basis basis(w.k, public_seed);
+    hint_gemm_fn gemm;
+    double hint_gpu_ms = 0;
+#ifdef DPW_HAVE_GPU
+    if (g)
+        gemm = [&](const int8_t * a, int64_t rows, std::vector<int32_t> & out) {
+            std::string why;
+            double elapsed = 0;
+            if (!gpu_int8_gemm(g, gw, a, rows, out, &elapsed, why)) throw std::runtime_error(why);
+            hint_gpu_ms += elapsed;
+            return true;
+        };
+#endif
+    lpn_weight key(w, sec, basis, private_seed, gemm);
+    const double setup_ms = now_ms() - setup_start;
+    merkle wt;
+    auto reg = register_weight_ptq1(w, &wt);
+    for (int64_t t : tokens) {
+        lpn_job job{(t + pad - 1) / pad * pad, w.k, w.n, {}, {}};
+        std::mt19937_64 rng(1234 + t);
+        std::vector<int32_t> x(t * w.k);
+        for (auto & v : x) v = int(rng() % 256) - 128;
+        const double mask_start = now_ms();
+        auto batch = key.mask(x.data(), t);
+        const double mask_ms = now_ms() - mask_start;
+        job.a = std::move(batch.masked);
+        job.a.resize(job.m * w.k);
+        header h;
+        h.sigma.fill(0x5a);
+        h.eta = t;
+        double start = now_ms();
+        job.commit(h, reg);
+        double commit = now_ms() - start;
+        start = now_ms();
+        auto op = lpn_prepare(job, h);
+        double prep = now_ms() - start;
+        const uint64_t target = UINT64_MAX >> 20;
+        lpn_result ref, result;
+        if (cpu) ref = lpn_solve(job, h, w, op, t, target, nullptr, nullptr);
+        if (g) {
+            for (int i = 0; i < reps; ++i) {
+                auto next = lpn_solve(job, h, w, op, t, target, g, gw);
+                if (cpu && (ref.y != next.y || !same_tiles({ref.stats}, {next.stats}))) return false;
+                if (!i || next.kernel_ms < result.kernel_ms) result = std::move(next);
+            }
+        } else {
+            result = std::move(ref);
+        }
+        const auto pf = lpn_open(job, h, w, wt, result.stats);
+        if (!lpn_verify(h, job.m, reg, pf, UINT64_MAX) || lpn_verify(h, job.m, reg, pf, target) != (result.stats.winners != 0)) {
+            fprintf(stderr, "LPN tile verification failed for %s at T=%lld\n", name.c_str(), (long long)t);
+            return false;
+        }
+        std::vector<int64_t> clear;
+        start = now_ms();
+        if (!key.settle(std::move(batch), result.y, nullptr, &clear)) {
+            fprintf(stderr, "LPN product settlement failed for %s\n", name.c_str());
+            return false;
+        }
+        const double settle_ms = now_ms() - start;
+        for (int row : {0, int(t - 1)})
+            for (int col : {0, int(w.n / 2), int(w.n - 1)}) {
+                int64_t expected = 0;
+                for (int l = 0; l < w.k / R; ++l) {
+                    int8_t wt[R];
+                    w.decode_block(col, l, wt);
+                    for (int z = 0; z < R; ++z) expected += x[row * w.k + l * R + z] * wt[z];
+                }
+                if (clear[row * w.n + col] != expected) return false;
+            }
+        printf("%s T=%lld LPN t=%d, commit %.2f prep %.2f mine %.2f (kernel %.2f) denoise %.2f ms, proof verified\n", name.c_str(), (long long)t,
+               profile.errors, commit, prep, result.mine_ms, result.kernel_ms, result.denoise_ms);
+        js << (first ? "" : ",\n") << "    {\"tensor\": \"" << name << "\", \"K\": " << w.k << ", \"N\": " << w.n << ", \"T\": " << t
+           << ", \"M_pad\": " << job.m << ", \"n_planes\": 1, \"planes_measured\": 1, \"t_errors\": " << profile.errors
+           << ", \"hint_bytes\": " << key.hint_bytes() << ", \"ms\": {\"setup_once\": " << setup_ms << ", \"hint_gpu\": " << hint_gpu_ms
+           << ", \"mask_and_correction\": " << mask_ms << ", \"settle_unmask\": " << settle_ms << ", \"commit\": " << commit
+           << ", \"prep_per_plane\": " << prep << ", \"gpu_mine_per_plane\": " << result.kernel_ms << ", \"mine_wall\": " << result.mine_ms
+           << ", \"denoise_per_plane\": " << result.denoise_ms << "}, \"subtiles\": " << result.stats.subtiles
+           << ", \"best_ticket\": " << result.stats.best
+           << ", \"proof_verifies\": true, \"gpu_bit_exact_vs_cpu\": " << (g && cpu ? "true" : "null") << "}";
+        first = false;
+        fflush(stdout);
+    }
+    return true;
+}
+
 int main(int argc, char ** argv) {
+    std::string scheme = "mlwe";
     std::string model, out_json = "results_dark_pouw_bench.json";
     std::vector<std::string> names = {"blk.0.ffn_gate.weight", "blk.0.ffn_down.weight"};
     std::vector<int64_t> Ts = {16, 64, 512, 2048};
@@ -220,6 +333,7 @@ int main(int argc, char ** argv) {
             return argv[++i];
         };
         if (a == "-m") model = next();
+        else if (a == "--scheme") scheme = next();
         else if (a == "--list-gpus") list_gpus = true;
         else if (a == "--synthetic") {
             model = "synthetic";
@@ -243,6 +357,10 @@ int main(int argc, char ** argv) {
         else if (a == "-o") out_json = next();
         else { fprintf(stderr, "unknown arg %s\n", a.c_str()); return 2; }
     }
+    if ((scheme != "lpn" && scheme != "mlwe") || (sec_bits != 80 && sec_bits != 128) || reps <= 0 || planes_measured <= 0 || (pad != SUB && pad != R)) {
+        fprintf(stderr, "invalid scheme, security level, repetition count, plane count, or padding\n");
+        return 2;
+    }
     if (list_gpus) {
 #ifdef DPW_HAVE_GPU
         std::string err;
@@ -264,9 +382,10 @@ int main(int argc, char ** argv) {
         return 0;
 #endif
     }
+    if (Ts.empty() || std::any_of(Ts.begin(),Ts.end(),[](int64_t t){ return t <= 0 || t > 65535 * R; }) || L < 1 || L > 127) return 2;
     const security_level sec = sec_bits == 80 ? security_level::everyday_80 : security_level::standard_128;
     if (model.empty()) {
-        fprintf(stderr, "usage: %s (-m model.gguf | --synthetic [K1xN1,...]) [--list-gpus] [--tensors a,b] [-T 16,64,512,2048] [-L 127] [--security 128|80] [-t threads] [--planes n] [--pad 16|128] [--no-cpu] [--no-gpu] [-o out.json]\n", argv[0]);
+        fprintf(stderr, "usage: %s (-m model.gguf | --synthetic [K1xN1,...]) [--list-gpus] [--tensors a,b] [-T 16,64,512,2048] [-L 127] [--scheme lpn|mlwe] [--security 128|80] [-t threads] [--planes n] [--pad 16|128] [--no-cpu] [--no-gpu] [-o out.json]\n", argv[0]);
         return 2;
     }
     if (threads > 0) set_threads(threads);
@@ -289,9 +408,10 @@ int main(int argc, char ** argv) {
     ggml_backend_t be_gpu = nullptr;
 #endif
 #else
-    void * g = nullptr;
+    gpu_ctx * g = nullptr;
     ggml_backend_t be_gpu = nullptr;
 #endif
+    if (!cpu && !g) { fprintf(stderr, "no requested miner available: %s\n", gpu_err.c_str()); return 1; }
     ggml_backend_t be_cpu = ggml_backend_cpu_init();
     ggml_backend_cpu_set_n_threads(be_cpu, n_threads());
 #ifdef DPW_HAVE_GPU
@@ -304,7 +424,7 @@ int main(int argc, char ** argv) {
            gpu_label.c_str());
 
     std::ostringstream js;
-    js << "{\n  \"tool\": \"llama-dark-pouw-bench\",\n  \"threads\": " << n_threads()
+    js << "{\n  \"tool\": \"llama-dark-pouw-bench\",\n  \"threads\": " << n_threads() << ",\n  \"scheme\": \"" << scheme << "\""
        << ",\n  \"security_level\": \"" << (sec == security_level::everyday_80 ? "everyday_80" : "standard_128")
        << "\",\n  \"security_bits\": " << (int) sec
        << ",\n  \"L\": " << L << ",\n";
@@ -321,6 +441,7 @@ int main(int argc, char ** argv) {
         if (!load_ptq1_0(model, name, lw)) return 1;
         const int64_t K = lw.w.k, N = lw.w.n;
         double t0 = now_ms();
+        if (scheme == "lpn" && !lpn_shape(SUB,K,N)) { fprintf(stderr,"invalid LPN weight shape\n"); return 1; }
         if (L > 1) {
             tern_weight_set_scales(lw.w, L);
         } else {
@@ -338,6 +459,20 @@ int main(int argc, char ** argv) {
             });
         }
         const double t_scales = now_ms() - t0;
+        if (scheme == "lpn") {
+            gpu_weight * gw = nullptr;
+#ifdef DPW_HAVE_GPU
+            if (g && !(gw = gpu_weight_upload(g,lw.w))) return 1;
+#endif
+            bool ok = false;
+            try { ok = bench_lpn(lw.w,name,Ts,pad,reps,cpu,g,gw,sec,js,first); }
+            catch (const std::exception & e) { fprintf(stderr, "%s: %s\n",name.c_str(),e.what()); }
+#ifdef DPW_HAVE_GPU
+            if (gw) gpu_weight_free(gw);
+#endif
+            if (!ok) return 1;
+            continue;
+        }
         const cipher_params cp = choose_params_3pc_weight(lw.w, 127, 3, 65536, sec);
         t0 = now_ms();
         const std::vector<digest> wl = weight_leaves(lw.w, cp.n_planes);

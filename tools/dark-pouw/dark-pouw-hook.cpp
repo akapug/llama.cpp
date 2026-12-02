@@ -4,6 +4,7 @@
 // CRT + rounding -> optional Freivalds settlement -> rescale to f32.
 //
 // Environment:
+//   DPW_SCHEME=mlwe|lpn    masking and mining protocol (default mlwe)
 //   DPW_LAYERS=all|a-b,c   layers to route (default all)      DPW_HEAD=0|1        route output.weight (default 1)
 //   DPW_L=127              integer group-scale levels         DPW_D_LWE=0         LWE dimension (0: min_secure_d_lwe
 //                                                                                    per plane count; a smaller value aborts)
@@ -37,6 +38,7 @@
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <memory>
 #include <set>
 #include <sstream>
 #include <string>
@@ -55,6 +57,8 @@ struct weight_entry {
     merkle w_reg_tree; // full Merkle tree over weight_leaves: serves both job::commit_cached and open_weight_block
     cmlwe_key key;     // per-weight Compact-MLWE key (own 65,536-row budget, 2-bit packed st_packed)
     cmlwe_hints hints;
+    std::unique_ptr<lpn_weight> lpn;
+    registered_ptq1_weight ptq1;
     double setup_ms = 0;
 #ifdef DPW_HAVE_GPU
     gpu_weight * gw = nullptr;
@@ -62,6 +66,7 @@ struct weight_entry {
 };
 
 struct sealed_tensor_entry {
+    const ggml_tensor * producer = nullptr;
     int64_t rows = 0, cols = 0;
     cmlwe_shares sh;             // 3 custodians' additive F_p61 shares (rows x cols)
     std::vector<float> sx;       // public per-row input scale (empty when already fixed-point at frac_bits)
@@ -100,6 +105,8 @@ struct state {
     bool head = true;
     int L = 127, d_lwe = 0, settle_every = 1, check_every = 0, target_bits = 20, pad = SUB;
     security_level sec = security_level::standard_128;
+    bool lpn = false;
+    std::map<int64_t, std::unique_ptr<lpn_basis>> bases;
     bool use_gpu = true, fixed_seed = false, combine_3pc = true;
     // nonlinear ops through the three custodians (DPW_NONLIN=1)
     bool nonlin = false;
@@ -211,20 +218,38 @@ weight_entry & get_weight(const ggml_tensor * w) {
             e.w.row_scale[(size_t) r] = (float) (sum / (double) nb);
         });
     }
-    e.cp = S->combine_3pc ? choose_params_3pc_weight(e.w, 127, 3, 65536, S->sec) : choose_params(e.w.k, S->L);
-    if (S->d_lwe > 0) {
-        const std::string why = cmlwe_d_lwe_refusal(S->d_lwe, e.cp.n_planes, S->sec);
-        if (!why.empty()) {
-            GGML_ABORT("dark-pouw: weight K=%lld L=%d needs %d planes: %s (DPW_D_LWE)", (long long) e.w.k, S->L, e.cp.n_planes, why.c_str());
-        }
-    }
-    e.wm = compute_weight_meta(e.w);
-    e.w_reg = register_weight(e.w, e.cp.n_planes, &e.w_reg_tree);
 #ifdef DPW_HAVE_GPU
     if (S->g) {
         e.gw = gpu_weight_upload(S->g, e.w);
     }
 #endif
+    if (S->lpn) {
+        auto & basis = S->bases[e.w.k];
+        if (!basis) basis = std::make_unique<lpn_basis>(e.w.k, draw("lpn/public", e.w.k));
+        hint_gemm_fn gemm;
+#ifdef DPW_HAVE_GPU
+        if (S->g && !e.gw) GGML_ABORT("dark-pouw: GPU weight upload failed");
+        if (e.gw)
+            gemm = [&](const int8_t * a, int64_t rows, std::vector<int32_t> & out) {
+                std::string err;
+                return gpu_int8_gemm(S->g, e.gw, a, rows, out, nullptr, err);
+            };
+#endif
+        e.ptq1 = register_weight_ptq1(e.w, &e.w_reg_tree);
+        e.lpn = std::make_unique<lpn_weight>(e.w, S->sec, *basis, draw("lpn/weight", S->weights.size()), gemm);
+        S->hints_bytes_used += e.lpn->hint_bytes();
+        ++S->hints_cached;
+    } else {
+        e.cp = S->combine_3pc ? choose_params_3pc_weight(e.w, 127, 3, 65536, S->sec) : choose_params(e.w.k, S->L);
+        if (S->d_lwe > 0) {
+            const std::string why = cmlwe_d_lwe_refusal(S->d_lwe, e.cp.n_planes, S->sec);
+            if (!why.empty()) {
+                GGML_ABORT("dark-pouw: weight K=%lld L=%d needs %d planes: %s (DPW_D_LWE)", (long long)e.w.k, S->L, e.cp.n_planes, why.c_str());
+            }
+        }
+        e.wm = compute_weight_meta(e.w);
+        e.w_reg = register_weight(e.w, e.cp.n_planes, &e.w_reg_tree);
+    }
     e.setup_ms = now_ms() - t0;
     S->setup_ms += e.setup_ms;
     return e;
@@ -235,44 +260,12 @@ bool is_direct_nonlin_producer(const char * name) {
     return k == "ffn_gate.weight" || k == "ffn_up.weight" || k == "ffn_gate_up.weight";
 }
 
-void compute(ggml_tensor * dst, const ggml_tensor * wt, const ggml_tensor * xt, void *) {
-    std::lock_guard<std::mutex> lk(S->mu);
-    const double t_all = now_ms();
-    GGML_ASSERT(xt->type == GGML_TYPE_F32 && ggml_is_contiguous(xt) && ggml_is_contiguous(dst));
-    weight_entry & we = get_weight(wt);
-    const tern_weight & w = we.w;
-    const cipher_params & cp = we.cp;
+void compute_mlwe(weight_entry & we, const ggml_tensor * wt, const std::vector<int32_t> & xi, int64_t T, uint64_t call,
+                  phase_sum & ms, double & setup_in_call, bool seal_only, cmlwe_shares & sh, std::vector<int64_t> & z) {
+    const auto & w = we.w;
+    const auto & cp = we.cp;
     const int64_t K = w.k, N = w.n;
-    const int64_t T = ggml_nelements(xt) / K;
-    const float * x = (const float *) xt->data;
-    float * y = (float *) dst->data;
-    const uint64_t call = S->calls++;
-    phase_sum ms;
-
-    // 1. int8 rows with exact deterministic Cauchy-Schwarz norm guard (never silently wraps joint_round)
-    double t0 = now_ms();
-    std::vector<int32_t> xi((size_t) (T * K));
-    std::vector<float> sx((size_t) T);
-    for (int64_t t = 0; t < T; ++t) {
-        float amax = 0.0f;
-        for (int64_t q = 0; q < K; ++q) amax = std::max(amax, std::fabs(x[t * K + q]));
-        sx[t] = amax > 0.0f ? amax / 127.0f : 1.0f;
-        const float inv = 1.0f / sx[t];
-        for (int64_t q = 0; q < K; ++q) xi[t * K + q] = (int32_t) std::lround(x[t * K + q] * inv);
-        if (!cmlwe_row_admissible(cp, &xi[t * K], K) && cp.x_l2_max > 0.0) {
-            double l2sq_f = 0.0;
-            for (int64_t q = 0; q < K; ++q) l2sq_f += (double) x[t * K + q] * (double) x[t * K + q];
-            const float min_sx = (float) (std::sqrt(l2sq_f) / (cp.x_l2_max * 0.985));
-            sx[t] = std::max(sx[t], min_sx);
-            const float inv2 = 1.0f / sx[t];
-            for (int64_t q = 0; q < K; ++q) {
-                const int32_t v = (int32_t) std::trunc(x[t * K + q] * inv2);
-                xi[t * K + q] = std::clamp(v, -127, 127);
-            }
-        }
-    }
-    ms.quant = now_ms() - t0;
-
+    double t0;
     // 2. encryption under this weight's own Compact-MLWE key (independent 65,536-row budget per tensor)
     t0 = now_ms();
     cmlwe_key & key = we.key;
@@ -291,7 +284,7 @@ void compute(ggml_tensor * dst, const ggml_tensor * wt, const ggml_tensor * xt, 
     GGML_ASSERT(cmlwe_encrypt(key, xi.data(), T, draw("cmlwe/seed_a", call), se, ct));
     ms.enc = now_ms() - t0;
 
-    double setup_in_call = 0;
+    setup_in_call = 0;
     // Precompute compact (int16 + sparse int32) custodian hints U_p = S_p W once per (weight, key generation) within budget.
     // Uses GPU int8 x PTQ1_0 kernel directly on VRAM-resident we.gw when available.
     if (we.hints.key_gen != key.gen && S->hint_budget_mb > 0) {
@@ -635,11 +628,8 @@ void compute(ggml_tensor * dst, const ggml_tensor * wt, const ggml_tensor * xt, 
     }
 
     // 6. custodians decrypt the active rows using offline mod-Q hints U_p = S_p W (after tile + ciphertext verification)
-    std::vector<int64_t> z;
     cmlwe_dec_timing dt;
-    const bool seal_only = S->nonlin && S->combine_3pc && is_direct_nonlin_producer(wt->name);
     if (S->combine_3pc) {
-        cmlwe_shares sh;
         const digest dmask = draw("cmlwe/dec-mask", call);
         std::vector<int64_t> * z_ptr = seal_only ? nullptr : &z;
         const bool dec_ok = do_settle
@@ -648,21 +638,7 @@ void compute(ggml_tensor * dst, const ggml_tensor * wt, const ggml_tensor * xt, 
         if (!dec_ok) {
             GGML_ABORT("dark-pouw: 3-party combine of %s (call %llu) failed or left the message window", wt->name, (unsigned long long) call);
         }
-        if (S->nonlin) {
-            sealed_tensor_entry se_out;
-            se_out.rows = T;
-            se_out.cols = N;
-            se_out.sh = std::move(sh);
-            se_out.sx = sx;
-            se_out.sw = w.row_scale;
-            se_out.frac_bits = 0;
-            // Data-independent public envelope from sx, w.row_scale, and cp.m_bias (never reads Z).
-            float max_sx = 0.0f, max_sw = 0.0f;
-            for (float v : sx) max_sx = std::max(max_sx, v);
-            for (float v : w.row_scale) max_sw = std::max(max_sw, v);
-            se_out.pub_abs_bound = std::clamp((double) max_sx * (double) max_sw * (double) cp.m_bias, 1.0, 256.0);
-            S->sealed_shares[dst->data] = std::move(se_out);
-        }
+
     } else {
         if (do_settle) {
             if (!cmlwe_decrypt_settled(key, ct, w, sct, z, dt, hp)) {
@@ -675,6 +651,125 @@ void compute(ggml_tensor * dst, const ggml_tensor * wt, const ggml_tensor * xt, 
     ms.custodian = dt.custodian_ms;
     ms.combine = dt.combine_ms;
 
+}
+
+void compute_lpn(weight_entry & we, const std::vector<int32_t> & xi, int64_t rows, uint64_t call, const char * name, phase_sum & ms,
+                 bool seal_only, cmlwe_shares & shares, std::vector<int64_t> & z) {
+    double t0 = now_ms();
+    auto batch = we.lpn->mask(xi.data(), rows);
+    ms.enc = now_ms() - t0;
+    const int64_t m = (rows + S->pad - 1) / S->pad * S->pad;
+    if (!lpn_shape(m, we.w.k, we.w.n)) GGML_ABORT("dark-pouw: invalid padded LPN dimensions on %s", name);
+    lpn_job job{m, we.w.k, we.w.n, std::move(batch.masked), {}};
+    job.a.resize(m * job.k);
+    header h{S->chain, call, {}};
+    t0 = now_ms();
+    job.commit(h, we.ptq1);
+    ms.commit = now_ms() - t0;
+    t0 = now_ms();
+    auto op = lpn_prepare(job, h);
+    ms.prep = now_ms() - t0;
+    gpu_ctx * g = nullptr;
+    gpu_weight * gw = nullptr;
+#ifdef DPW_HAVE_GPU
+    g = S->g;
+    gw = we.gw;
+#endif
+    const uint64_t target = UINT64_MAX >> S->target_bits;
+    auto result = lpn_solve(job, h, we.w, op, rows, target, g, gw);
+    ms.mine = result.mine_ms;
+    ms.denoise = result.denoise_ms;
+    S->gpu_kernel_ms += result.kernel_ms;
+    t0 = now_ms();
+    if (S->verify_tiles) {
+        auto proof = lpn_open(job, h, we.w, we.w_reg_tree, result.stats);
+        ++S->tile_verifies;
+        if (!lpn_verify(h, m, we.ptq1, proof, result.stats.winners ? target : UINT64_MAX)) {
+            ++S->tile_fail;
+            GGML_ABORT("dark-pouw: LPN tile rejected on %s", name);
+        }
+        S->tile_verify_ms += now_ms() - t0;
+    }
+    ++S->settles;
+    if (!we.lpn->settle(std::move(batch), result.y, S->nonlin ? &shares : nullptr, seal_only ? nullptr : &z)) {
+        ++S->settle_fail;
+        GGML_ABORT("dark-pouw: LPN product rejected on %s", name);
+    }
+    ms.settle = now_ms() - t0;
+    S->winners += result.stats.winners;
+    if (result.stats.best < S->best) {
+        S->best = result.stats.best;
+        S->best_where = std::string(name) + " call " + std::to_string(call);
+    }
+    S->chain = ts(ds::TICKET).absorb(h.sigma.data(), 32).absorb(h.root.data(), 32).absorb_u64(result.stats.best).digest_out();
+}
+
+void compute(ggml_tensor * dst, const ggml_tensor * wt, const ggml_tensor * xt, void *) {
+    std::lock_guard<std::mutex> lk(S->mu);
+    const double t_all = now_ms();
+    GGML_ASSERT(xt->type == GGML_TYPE_F32 && ggml_is_contiguous(xt) && ggml_is_contiguous(dst));
+    const double setup_before = S->setup_ms;
+    weight_entry & we = get_weight(wt);
+    const tern_weight & w = we.w;
+    const cipher_params & cp = we.cp;
+    const int64_t K = w.k, N = w.n;
+    const int64_t T = ggml_nelements(xt) / K;
+    const float * x = (const float *) xt->data;
+    float * y = (float *) dst->data;
+    const uint64_t call = S->calls++;
+    phase_sum ms;
+
+    // 1. int8 rows with exact deterministic Cauchy-Schwarz norm guard (never silently wraps joint_round)
+    double t0 = now_ms();
+    std::vector<int32_t> xi((size_t) (T * K));
+    std::vector<float> sx((size_t) T);
+    for (int64_t t = 0; t < T; ++t) {
+        float amax = 0.0f;
+        for (int64_t q = 0; q < K; ++q) amax = std::max(amax, std::fabs(x[t * K + q]));
+        sx[t] = amax > 0.0f ? amax / 127.0f : 1.0f;
+        const float inv = 1.0f / sx[t];
+        for (int64_t q = 0; q < K; ++q) xi[t * K + q] = (int32_t) std::lround(x[t * K + q] * inv);
+        if (!S->lpn && cp.x_l2_max > 0.0 && !cmlwe_row_admissible(cp, &xi[t * K], K)) {
+            double l2sq_f = 0.0;
+            for (int64_t q = 0; q < K; ++q) l2sq_f += (double) x[t * K + q] * (double) x[t * K + q];
+            const float min_sx = (float) (std::sqrt(l2sq_f) / (cp.x_l2_max * 0.985));
+            sx[t] = std::max(sx[t], min_sx);
+            const float inv2 = 1.0f / sx[t];
+            for (int64_t q = 0; q < K; ++q) {
+                const int32_t v = (int32_t) std::trunc(x[t * K + q] * inv2);
+                xi[t * K + q] = std::clamp(v, -127, 127);
+            }
+        }
+    }
+    ms.quant = now_ms() - t0;
+
+    const bool seal_only = S->nonlin && S->combine_3pc && is_direct_nonlin_producer(wt->name);
+    std::vector<int64_t> z;
+    cmlwe_shares sh;
+    double setup_in_call = 0;
+    if (S->lpn) {
+        setup_in_call = S->setup_ms - setup_before;
+        compute_lpn(we,xi,T,call,wt->name,ms,seal_only,sh,z);
+    } else {
+        compute_mlwe(we,wt,xi,T,call,ms,setup_in_call,seal_only,sh,z);
+    }
+    if (S->nonlin && S->combine_3pc) {
+        sealed_tensor_entry se_out;
+        se_out.producer = dst;
+        se_out.rows = T;
+        se_out.cols = N;
+        se_out.sh = std::move(sh);
+        se_out.sx = sx;
+        se_out.sw = w.row_scale;
+        se_out.frac_bits = 0;
+        // Data-independent public envelope from sx, w.row_scale, and cp.m_bias (never reads Z).
+        float max_sx = 0.0f, max_sw = 0.0f;
+        for (float v : sx) max_sx = std::max(max_sx, v);
+        for (float v : w.row_scale) max_sw = std::max(max_sw, v);
+        se_out.pub_abs_bound = std::clamp((double) max_sx * (double) max_sw * (double) (S->lpn ? we.lpn->bound() : cp.m_bias), 1.0, 256.0);
+        S->sealed_shares[dst->data] = std::move(se_out);
+    }
+
     if (seal_only) {
         memset(y, 0, (size_t) T * (size_t) N * sizeof(float));
     } else {
@@ -686,7 +781,7 @@ void compute(ggml_tensor * dst, const ggml_tensor * wt, const ggml_tensor * xt, 
     }
 
     // 7. accuracy against the f32 PTQ1_0 product on 64 sampled columns
-    if (S->check_every > 0 && call % (uint64_t) S->check_every == 0) {
+    if (!seal_only && S->check_every > 0 && call % (uint64_t) S->check_every == 0) {
         t0 = now_ms();
         double num = 0, den = 0;
         int8_t tr[R];
@@ -712,18 +807,16 @@ void compute(ggml_tensor * dst, const ggml_tensor * wt, const ggml_tensor * xt, 
         S->check_err_max = std::max(S->check_err_max, rel);
         ms.check = now_ms() - t0;
     }
-    const double setup_total = (wt->data && S->calls == 1) ? 0.0 : 0.0;
-    (void) setup_total;
     ms.total = now_ms() - t_all - ms.check - setup_in_call;
 
     const double ops = 2.0 * (double) T * K * N;
     for (bucket * b : {&S->by_t[T], &S->by_kind[kind_of(wt->name)]}) {
-        b->bytes_to_miner += (double) cp.n_planes * T * K;
-        b->bytes_from_miner += (double) cp.n_planes * T * N;
-        b->bytes_shares += S->combine_3pc ? 3.0 * T * N * 8 : 0.0;
+        b->bytes_to_miner += (S->lpn ? 12.0 : double(cp.n_planes)) * T * K;
+        b->bytes_from_miner += (S->lpn ? 4.0 : double(cp.n_planes)) * T * N;
+        b->bytes_shares += S->combine_3pc && !seal_only ? 3.0 * T * N * 8 : 0.0;
         b->calls++;
         b->rows += T;
-        b->planes += cp.n_planes;
+        b->planes += S->lpn ? 1 : cp.n_planes;
         b->useful_ops += ops;
         b->ms.add(ms);
     }
@@ -744,12 +837,12 @@ void write_stats() {
         if (c == '"' || c == '\\' || c == '\n') c = ' ';
     }
     std::ostringstream js;
-    js << "{\n  \"backend\": \"" << backend << "\",\n  \"security_level\": \""
+    js << "{\n  \"scheme\": \"" << (S->lpn ? "lpn" : "mlwe") << "\",\n  \"backend\": \"" << backend << "\",\n  \"security_level\": \""
        << (S->sec == security_level::everyday_80 ? "everyday_80" : "standard_128") << "\", \"security_bits\": " << (int) S->sec
        << ", \"L\": " << S->L << ", \"d_lwe_override\": " << S->d_lwe << ", \"route_head\": " << (S->head ? "true" : "false")
        << ", \"threads\": " << n_threads() << ", \"pad\": " << S->pad << ", \"combine\": \"" << (S->combine_3pc ? "3pc" : "client") << "\""
        << ", \"denoise\": \"" << (S->denoise == denoise_path::rank ? "rank" : S->denoise == denoise_path::rows ? "rows" : "auto") << "\""
-       << ", \"gpu_checked_vs_cpu\": " << (S->gpu_checked ? "true" : "false") << ", \"gpu_matches_cpu\": " << (S->gpu_checked && S->gpu_ok ? "true" : "false")
+       << ", \"gpu_checked_vs_cpu\": " << (S->gpu_checked ? "true" : "false") << ", \"gpu_matches_cpu\": " << (S->gpu_checked ? (S->gpu_ok ? "true" : "false") : "null")
        << ", \"gpu_checked_row_counts\": " << S->gpu_checked_m.size() << ", \"gpu_kernel_ms_total\": " << S->gpu_kernel_ms << ",\n  \"calls\": " << S->calls << ", \"rekeys\": " << S->rekeys << ", \"weights_prepared\": " << S->weights.size()
        << ", \"weight_setup_ms_total\": " << S->setup_ms << ", \"hints_cached_weights\": " << S->hints_cached
        << ", \"hints_mb\": " << (double) S->hints_bytes_used / (1024.0 * 1024.0)
@@ -896,7 +989,7 @@ void nl_compute(ggml_tensor * dst, void * data, void *) {
     auto find_sealed = [&](const ggml_tensor * t) -> const sealed_tensor_entry * {
         if (!t || !ggml_is_contiguous(t)) return nullptr;
         auto it = S->sealed_shares.find(t->data);
-        if (it == S->sealed_shares.end()) return nullptr;
+        if (it == S->sealed_shares.end() || it->second.producer != t) return nullptr;
         if (it->second.rows * it->second.cols != ggml_nelements(t)) return nullptr;
         return &it->second;
     };
@@ -1017,6 +1110,7 @@ void nl_compute(ggml_tensor * dst, void * data, void *) {
         }
     }
     sealed_tensor_entry se_dst;
+    se_dst.producer = dst;
     se_dst.rows = ggml_nrows(dst);
     se_dst.cols = dst->ne[0];
     se_dst.sh.z = std::move(out_sh);
@@ -1067,6 +1161,10 @@ extern "C" __attribute__((visibility("default"))) const llama_mul_mat_hook_i * l
                 }
             }
         }
+        if (const char * scheme = getenv("DPW_SCHEME")) {
+            if (!strcmp(scheme,"lpn")) S->lpn = true;
+            else if (strcmp(scheme,"mlwe")) GGML_ABORT("DPW_SCHEME must be lpn or mlwe");
+        }
         S->head = env_int("DPW_HEAD", 1) != 0;
         S->L = env_int("DPW_L", 127);
         const int sec_bits = env_int("DPW_SECURITY", 128);
@@ -1086,6 +1184,7 @@ extern "C" __attribute__((visibility("default"))) const llama_mul_mat_hook_i * l
         S->hint_budget_mb = env_int("DPW_HINT_MB", 16384);
         S->check_every = env_int("DPW_CHECK", 0);
         S->target_bits = env_int("DPW_TARGET_BITS", 20);
+        if (S->target_bits < 0 || S->target_bits > 63 || S->L < 1 || S->L > 127) GGML_ABORT("invalid DPW_TARGET_BITS or DPW_L");
         S->pad = env_int("DPW_PAD", SUB);
         S->nonlin = env_int("DPW_NONLIN", 0) != 0;
         S->nonlin_threads = env_int("DPW_NONLIN_THREADS", 2);
@@ -1115,6 +1214,7 @@ extern "C" __attribute__((visibility("default"))) const llama_mul_mat_hook_i * l
         if (S->pad != SUB && S->pad != R) {
             GGML_ABORT("dark-pouw: DPW_PAD=%d must be %d or %d", S->pad, SUB, R);
         }
+        if (S->lpn && S->nonlin && !S->combine_3pc) GGML_ABORT("sealed LPN outputs require DPW_COMBINE=3pc");
         S->use_gpu = env_int("DPW_GPU", 1) != 0;
         if (const char * v = getenv("DPW_SEED")) {
             S->fixed_seed = true;
@@ -1142,9 +1242,9 @@ extern "C" __attribute__((visibility("default"))) const llama_mul_mat_hook_i * l
             fprintf(stderr, "dark-pouw: %s kernel mines full row tiles only; job rows padded to %d\n", DPW_GPU_NAME, S->pad);
         }
 #endif
-        fprintf(stderr, "dark-pouw: miner backend %s, security=%s (%d-bit), L=%d, d_lwe=%s, pad %d, combine %s, threads %d\n", S->backend.c_str(),
+        fprintf(stderr, "dark-pouw: %s miner backend %s, security=%s (%d-bit), L=%d, d_lwe=%s, pad %d, combine %s, threads %d\n", S->lpn ? "lpn" : "mlwe", S->backend.c_str(),
                 S->sec == security_level::everyday_80 ? "everyday_80" : "standard_128", (int) S->sec, S->L,
-                S->d_lwe > 0 ? std::to_string(S->d_lwe).c_str() : "per plane count", S->pad, S->combine_3pc ? "3pc" : "client", n_threads());
+                S->lpn ? "unused" : S->d_lwe > 0 ? std::to_string(S->d_lwe).c_str() : "per plane count", S->pad, S->combine_3pc ? "3pc" : "client", n_threads());
         atexit(write_stats);
     }
     g_hook.want = want;

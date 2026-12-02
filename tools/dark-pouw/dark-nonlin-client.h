@@ -61,7 +61,7 @@ class dnl_client {
                          int64_t rows, int64_t len,
                          std::array<std::vector<uint64_t>, 3> * out_shares, float * y_opt);
 
-    // Boundary wrappers for inputs originating from unhooked F32 ops (shares using public static scaling; no cleartext amax/row-max).
+    // Encode existing F32 rows into the fixed-point input ranges before sharing each value.
     void rms_norm(const float * x, int64_t rows, int64_t d, float eps,
                   std::array<std::vector<uint64_t>, 3> * out_shares, float * y_opt);
     void silu(const float * g, int64_t n, std::array<std::vector<uint64_t>, 3> * out_shares, float * y_opt);

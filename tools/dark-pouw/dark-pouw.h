@@ -541,4 +541,101 @@ bool settle_integer_gemm(const int64_t * a, int64_t m, int64_t k, const tern_wei
 bool settle_ct_lift(const std::vector<std::vector<uint8_t>> & ct_b, const std::vector<std::vector<uint8_t>> & y_planes,
                     int n_planes, int64_t t_tok, const tern_weight & w, const digest & root);
 
+
+// Exact single-plane delegation over GF(2^31 - 1).
+constexpr uint32_t M31 = 0x7fffffff;
+constexpr int LPN_DIM = 1024;
+struct lpn_profile {
+    int dual_weight = 0, errors = 0;
+    double dual_bits = 0, prange_bits = 0;
+};
+lpn_profile lpn_parameters(int64_t k, security_level sec);
+
+bool lpn_shape(int64_t m, int64_t k, int64_t n);
+
+struct lpn_job {
+    int64_t m, k, n;
+    std::vector<uint32_t> a;
+    merkle a_tree;
+    void commit(header & h, const registered_ptq1_weight & weight);
+};
+
+struct lpn_operands {
+    std::vector<uint32_t> a1, pl, fr;
+};
+void lpn_midstate(const header & h, uint64_t mid[25]);
+lpn_operands lpn_prepare(const lpn_job & job, const header & h);
+void lpn_mine_cpu(const lpn_job & job, const header & h, const tern_weight & w, const lpn_operands & op, uint64_t target,
+                  std::vector<uint32_t> & c, mine_stats & st);
+using lpn_gemm_fn = std::function<void(const uint32_t *, int64_t, int64_t, std::vector<uint32_t> &)>;
+void lpn_denoise(const lpn_job & job, const tern_weight & w, const lpn_operands & op, int64_t rows, std::vector<uint32_t> & c,
+                 const lpn_gemm_fn & gpu = {});
+
+struct gpu_ctx;
+struct gpu_weight;
+struct lpn_result {
+    std::vector<uint32_t> y;
+    mine_stats stats;
+    double mine_ms = 0, kernel_ms = 0, denoise_ms = 0;
+};
+lpn_result lpn_solve(const lpn_job & job, const header & h, const tern_weight & w, const lpn_operands & op, int64_t rows, uint64_t target,
+                     gpu_ctx * g, gpu_weight * gw);
+
+struct lpn_proof {
+    mine_stats at;
+    digest a_root;
+    std::vector<digest> path;
+    std::vector<uint32_t> strip;
+    ptq1_weight_opening weight;
+    std::array<uint32_t, SUB * SUB> tile;
+};
+lpn_proof lpn_open(const lpn_job & job, const header & h, const tern_weight & w, const merkle & tree, const mine_stats & at);
+bool lpn_verify(const header & h, int64_t m, const registered_ptq1_weight & w, const lpn_proof & proof, uint64_t target);
+
+struct lpn_batch {
+    std::vector<uint32_t> masked;
+
+  private:
+    friend class lpn_weight;
+    std::array<std::vector<uint32_t>, 3> correction, dots;
+    uint64_t id = 0;
+    digest binding{};
+    const class lpn_weight * owner = nullptr;
+};
+
+class lpn_basis {
+  public:
+    lpn_basis(int64_t k, const digest & public_seed);
+
+  private:
+    friend class lpn_weight;
+    int64_t k;
+    std::vector<uint32_t> lt;
+};
+
+// The registered weight, its packed storage and the public basis must stay immutable for this key's lifetime.
+class lpn_weight {
+  public:
+    lpn_weight(const tern_weight & w, security_level sec, const lpn_basis & basis, const digest & secret_seed, const hint_gemm_fn & gpu = {});
+    lpn_weight(const lpn_weight &) = delete;
+    lpn_weight & operator=(const lpn_weight &) = delete;
+    // Serialized by the caller. Only one outstanding batch can be settled.
+    lpn_batch mask(const int32_t * x, int64_t rows);
+    bool settle(lpn_batch && batch, const std::vector<uint32_t> & y, cmlwe_shares * sealed, std::vector<int64_t> * clear);
+    size_t hint_bytes() const { return ltw.size() * sizeof(uint32_t); }
+    uint64_t bound() const { return output_bound; }
+
+  private:
+    int64_t k, n;
+    lpn_profile profile;
+    uint64_t sequence = 0, output_bound = 0;
+    bool pending = false, retired = false;
+    digest binding, input_seed, lift_seed;
+    std::array<digest, 3> custodian_seed, pair_seed;
+    const lpn_basis & basis;
+    const tern_weight & weight;
+    std::vector<uint32_t> ltw;
+    std::array<std::vector<uint32_t>, 3> probe, wprobe;
+};
+
 } // namespace dpw

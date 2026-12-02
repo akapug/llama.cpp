@@ -52,6 +52,10 @@ bool gpu_mine_plane(gpu_ctx * ctx, gpu_weight * gw, int64_t m, int64_t k, int64_
                     const uint8_t * a1, const uint8_t * pl, const uint8_t * fr, uint64_t target, int flags, int64_t n_out,
                     std::vector<uint8_t> & c_prime, mine_stats & st, std::vector<mine_stats> * per_tile, gpu_run & run, std::string & err);
 
+bool gpu_lpn_mine(gpu_ctx * ctx, gpu_weight * gw, int64_t m, int64_t k, int64_t n, const header & h,
+                  const uint32_t * a1, const uint32_t * pl, const uint32_t * fr, uint64_t target, int flags, int64_t n_out,
+                  std::vector<uint32_t> & c, mine_stats & st, gpu_run & run, std::string & err);
+
 // Asynchronous form (gpu_async true): begin uploads and submits plane t on slot 0 or 1 and returns; end waits for that
 // slot and returns what gpu_mine_plane would. Lets the host prepare the next plane while one mines. Metal: synchronous
 // only (gpu_async false; begin/end refuse).
