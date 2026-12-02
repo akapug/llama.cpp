@@ -1,17 +1,47 @@
 > [!NOTE]
-> **This is `llama-dark-pouw`**, a fork of the PrismML llama.cpp line (branch `prism`). It adds **Dark-PoUW**: useful proof-of-work in which miners run real model matmuls on encrypted activations. A miner never sees the prompt. Its integer product can be checked by a Freivalds settlement; in the hook this is opt-in (`DPW_SETTLE`), and a failed settlement is counted, not refused.
+> **This is `llama-dark-pouw`** (branch **`dark-pouw`** on [`emberian/llama-dark-pouw`](https://github.com/emberian/llama-dark-pouw/tree/dark-pouw), forked from the PrismML `llama.cpp` `prism` line). It adds **Dark-PoUW**: encrypted proof-of-useful-work inference where untrusted GPU miners execute real `PTQ1_0` ternary model matmuls over masked activations without ever seeing the prompt, verified before decryption on **Apple Silicon Metal**, **Linux Mesa RADV Vulkan**, and **CPU (AVX-VNNI / AArch64 NEON)**.
 >
-> The work is on branch **`dark-pouw`**, in `tools/dark-pouw/`:
-> - **The miner.** A fused PTQ1_0 Dark-PoUW miner for CPU (NEON), Vulkan (`dark-pouw-vulkan.cpp`, `dpw_mine.comp`) and Metal (`dark-pouw.metal`, tested on an emulator only). Its root, noise, tickets, cheater detection and proofs are bit-exact with the Rust reference crate in [emberian/hfhss](https://github.com/emberian/hfhss) (`crates/dark-pouw`).
-> - **The hook.** `LLAMA_MUL_MAT_HOOK_LIB` routes every PTQ1_0 matmul of all 64 layers and the LM head through the miner.
-> - **Tile verification against a registered weight** (`register_weight`, `verify_tile_registered` in `dark-pouw.cpp`). It requires every strip of the winning block to open against the registered root, and that block to have rank at least `R - 1` modulo the plane's prime, which refuses the stacked-H cheater (`test-dark-pouw.cpp`). The hook does not call it yet.
-> - **Nonlinear ops on three custodians** (`DPW_NONLIN=1`, `dark-nonlin-client.cpp`). RMS_NORM, SILU, SWIGLU and SOFT_MAX run on the reference crate's three-custodian service, as separate processes. The client accepts an output only if its MAC check holds. Built; no test in this tree runs the client, and it is not measured.
+> **What ships in `tools/dark-pouw/` (bit-exact with [`emberian/hfhss`](https://github.com/emberian/hfhss)):**
+> - **Single-plane exact `M31` `LPN-PoUW` (`--scheme lpn` / `DPW_SCHEME=lpn`)**: Multiplies signed 8-bit activations against registered `PTQ1_0` weights over `GF(2^31 - 1)` with exact sparse-noise cancellation (zero lattice rounding, zero 5/6-plane CRT lift, zero sample-count rekey schedule on honest calls), pair-coheld pre-unmask settlement (`< 2^-123`), `GL(128, M31)` tile mining, and `15.82 GiB` total hint cache across all `401/401` Bonsai-27B weights (vs `59.3 GiB` for 3-custodian `Standard128` MLWE). CPU, Metal, and Vulkan (scalar + packed-dot; all 19 SPIR-V shaders `spirv-val` clean) match the Rust `mine_lpn_cpu` reference bit-for-bit.
+> - **Multi-plane Compact-MLWE (`--scheme mlwe` default, `Standard128` default / `Everyday80` opt-in)**: Per-weight 2-bit packed ternary keys, deterministic Cauchy-Schwarz/Holder activation bounds (sub-Gaussian Bernstein tails strictly on i.i.d. LWE noise), GPU-native compact `int16` hints, branchless aligned Keccak ticket mining (`dpw_mine.comp` / `dark-pouw.metal`), multi-scale `block_admissible` structural rank checks (`full >= 127`, all 12 off-diagonal `32x32 >= 24`, multi-scale Kronecker `16x16 >= 12`), and pre-decrypt GPU `dpw_lift` + zero-spill `dpw_settle_probe` (`p61 x M61` `<= 2^-180` under `Standard128`; 2-probe `p61` `<= 2^-121.9` under `Everyday80` with auto `M61` fallback).
+> - **Sealed 3-custodian nonlinear layers (`DPW_NONLIN=1`, `dark-nonlin-client.cpp`)**: Lifts settled shares into additive `Fp61` shares and routes `RMS_NORM`, `SILU`, `SWIGLU`, and `SOFT_MAX` across three separate `dark_custodiand` OS processes over `DNL2` / `MAC2` authenticated frames without reconstructing cleartext activations at the client.
 >
-> [`DARK_POUW_ARCHITECTURE.md`](DARK_POUW_ARCHITECTURE.md) has the design, the kernel's dataflow, the security parameters and the results. `[Measured]` on Ternary Bonsai 2.5 27B (PTQ1_0 with MTP), all 64 layers and the head dark, on an i9-12900 with an RX 6750 XT (§9.4):
-> - Vulkan miner, 16-row jobs, GPU denoise: 32.8 s per token plain and 15.7 s with MTP (68% acceptance).
-> - For the first plane at each job row count, the GPU transcript equals the CPU miner's bit for bit; the other planes are not compared. Every settlement run was accepted, and the dark output tokens are the stock greedy tokens.
+> **Measured Metal & Vulkan Benchmarks (`Ternary-Bonsai-2.5-27B`, [`DARK_POUW_ARCHITECTURE.md`](DARK_POUW_ARCHITECTURE.md)):**
 >
-> The CPU-only runs on an Apple M2 Max are in §8, with raw data in `results_dark_pouw_metal.json`.
+> | Workload & Hardware | Scheme / Profile | Measured Result | Verification / Notes |
+> | --- | --- | ---: | --- |
+> | **RADV RX 6750 XT single-plane `ffn_gate` (`5120x17408`, `T=2048`)** | MLWE Vulkan `dpw_mine` | **`61.87 ms` (`11.80 TOPS`)** | Faster than stock `ggml` Vulkan (`66.26 ms`); `ffn_down` `62.80 ms` (`11.63 TOPS`) |
+> | **RADV RX 6750 XT full 64-layer Bonsai-27B MTP (`DPW_SETTLE=1`)** | `Standard128` (6pl, `D=2560`) | **`13.19 s/tok`** (`2.08x` vs `27.44 s`) | `3,627/3,627` tiles & pre-decrypt settlements pass (`68.4%` MTP, `0.800%` mean `rel_err`) |
+> | **RADV RX 6750 XT Layer-0 `T=4` MTP (`DPW_VERIFY_TILES=1 DPW_SETTLE=1`)** | `Std128` / `Ev80 L=16` / `Ev80 L=1` | **`77.13` / `63.82` / `59.12 ms`** | Settle `13.83` / `9.01` / `9.53 ms` per call; bit-exact vs CPU |
+> | **Apple M2 Max Metal `LPN` vs `MLWE` (`T=16`, `Standard128`)** | `5120x17408` / `17408x5120` / `5120x34816` | **`48.1` / `54.0` / `102.9 ms`** | **`3.79x`** / **`5.66x`** / **`3.40x`** faster GPU mine than 6-plane MLWE (`182.4` / `305.4` / `349.3 ms`) |
+> | **Apple M2 Max Metal full 64-layer Bonsai-27B MTP (`DPW_SETTLE=1`)** | `Everyday80` (`L=16`, 5pl, `D=1472`) | **`351.51 ms/call`** (`100%` cached) | `2,416/2,416` pass, `1.848%` mean `rel_err`, `401/401` weights in `11.37 GiB/custodian` |
+> | **Apple M2 Max real 27B GGUF `DPW_SCHEME=lpn DPW_NONLIN=1`** | Sealed LPN + 3-proc nonlin | **`3,068,928` MAC-auth elems** | Exact greedy token match (`xml`), `0` rekeys; SiLU test `128` outputs `max_abs_err = 0.000090` |
+>
+> **Build & Verify in 3 Commands:**
+> ```sh
+> # 1. Build with Metal (macOS) or Vulkan (Linux: -DGGML_VULKAN=ON, needs glslc)
+> cmake -B build -DGGML_METAL=ON -DLLAMA_DARK_POUW=ON && cmake --build build -j8
+>
+> # 2. Run bit-exact CPU/GPU LPN-PoUW & Compact-MLWE verification + negative tamper tests
+> build/bin/llama-dark-pouw-test --lpn-gpu
+>
+> # 3. Run zero-download synthetic LPN vs MLWE benchmark (128-bit or --security 80)
+> build/bin/llama-dark-pouw-bench --scheme lpn --synthetic 5120x17408,17408x5120,5120x34816 --security 128 -T 16,64 --no-cpu
+> ```
+>
+> **Honest Scope & Threat-Model Boundaries:**
+> - **In-process linear custodians vs separate nonlinear daemons:** In `libdark-pouw-hook`, the 3 linear custodian roles currently execute inside the hook process, while `DPW_NONLIN=1` launches 3 separate `dark_custodiand` OS processes. Multi-host custodian separation lives in [`dreggference`](https://github.com/emberian/dreggference) (`dreggference-node`).
+> - **Profile & scaling trade-offs:** `Standard128` (`>= 149.5b` cl / `>= 134.8b` qu MLWE; `>= 178.2b` ISD LPN) is the default; `Everyday80` (`>= 88.8b` cl / `>= 80.2b` qu MLWE; `>= 127.8b` ISD LPN) is explicit opt-in (`DPW_SECURITY=80`). At large `T=512` LPN batches on M2 Max, host mask generation currently dominates GPU mine time (`DARK_POUW_ARCHITECTURE.md`).
+> - **Push hygiene:** This fork tracks upstream `llama.cpp` on `origin` and publishes Dark-PoUW exclusively on remote `ember` branch `dark-pouw`.
+>
+> **Constellation:**
+> [`dreggference`](https://github.com/emberian/dreggference) ([Explorer](https://emberian.github.io/dreggference/)) |
+> [`hfhss`](https://github.com/emberian/hfhss) ([Live Verifier](https://emberian.github.io/hfhss/)) |
+> **`llama-dark-pouw`** |
+> [`dsig-v2`](https://github.com/emberian/dsig-v2) ([Overview](https://emberian.github.io/dsig-v2/)) |
+> [`panzk`](https://github.com/emberian/panzk) ([Overview](https://emberian.github.io/panzk/)) |
+> [`qsag`](https://github.com/emberian/qsag) ([Overview](https://emberian.github.io/qsag/)) |
+> [`keygate`](https://github.com/emberian/keygate)
 >
 > Everything below is the upstream README.
 
