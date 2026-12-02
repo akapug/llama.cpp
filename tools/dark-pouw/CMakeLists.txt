@@ -8,19 +8,21 @@ elseif (GGML_VULKAN)
     set(DPW_GPU vulkan)
 endif()
 if (DPW_GPU STREQUAL "vulkan")
-    # dpw_mine.comp -> SPIR-V word lists included by dark-pouw-vulkan.cpp (int8 dot4 build and scalar fallback)
+    # dpw_mine.comp + LPN shaders -> SPIR-V word lists included by dark-pouw-vulkan.cpp (int8 dot4 and scalar fallback)
     find_package(Vulkan COMPONENTS glslc REQUIRED)
     set(DPW_SPV_INCS "")
     foreach (tm 16 32 64 128)
         foreach (variant dot4 scalar)
             set(defs -DTM=${tm})
+            set(env vulkan1.2)
             if (variant STREQUAL "dot4")
                 list(APPEND defs -DDPW_DOT4)
+                set(env vulkan1.3)
             endif()
             foreach(kernel dpw_mine lpn_pouw)
                 set(out ${CMAKE_CURRENT_BINARY_DIR}/${kernel}_tm${tm}_${variant}.spv.inc)
                 add_custom_command(OUTPUT ${out}
-                    COMMAND ${Vulkan_GLSLC_EXECUTABLE} -fshader-stage=compute --target-env=vulkan1.3 -O ${defs} -mfmt=num
+                    COMMAND ${Vulkan_GLSLC_EXECUTABLE} -fshader-stage=compute --target-env=${env} -O ${defs} -mfmt=num
                             -o ${out} ${CMAKE_CURRENT_SOURCE_DIR}/${kernel}.comp
                     DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/${kernel}.comp
                     COMMENT "glslc ${kernel}.comp (TM=${tm}, ${variant})")
@@ -28,26 +30,32 @@ if (DPW_GPU STREQUAL "vulkan")
             endforeach()
         endforeach()
     endforeach()
-    foreach (variant dot4 scalar)
-        set(defs "")
-        if (variant STREQUAL "dot4")
-            set(defs -DDPW_DOT4)
-        endif()
-        set(out ${CMAKE_CURRENT_BINARY_DIR}/dpw_lift_${variant}.spv.inc)
-        add_custom_command(OUTPUT ${out}
-            COMMAND ${Vulkan_GLSLC_EXECUTABLE} -fshader-stage=compute --target-env=vulkan1.3 -O ${defs} -mfmt=num
-                    -o ${out} ${CMAKE_CURRENT_SOURCE_DIR}/dpw_lift.comp
-            DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/dpw_lift.comp
-            COMMENT "glslc dpw_lift.comp (${variant})")
-        list(APPEND DPW_SPV_INCS ${out})
+    foreach (kernel dpw_lift lpn_m31_gemm lpn_slab_gemm)
+        foreach (variant dot4 scalar)
+            set(defs "")
+            set(env vulkan1.2)
+            if (variant STREQUAL "dot4")
+                set(defs -DDPW_DOT4)
+                set(env vulkan1.3)
+            endif()
+            set(out ${CMAKE_CURRENT_BINARY_DIR}/${kernel}_${variant}.spv.inc)
+            add_custom_command(OUTPUT ${out}
+                COMMAND ${Vulkan_GLSLC_EXECUTABLE} -fshader-stage=compute --target-env=${env} -O ${defs} -mfmt=num
+                        -o ${out} ${CMAKE_CURRENT_SOURCE_DIR}/${kernel}.comp
+                DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/${kernel}.comp
+                COMMENT "glslc ${kernel}.comp (${variant})")
+            list(APPEND DPW_SPV_INCS ${out})
+        endforeach()
     endforeach()
-    set(out_sp ${CMAKE_CURRENT_BINARY_DIR}/dpw_settle_probe.spv.inc)
-    add_custom_command(OUTPUT ${out_sp}
-        COMMAND ${Vulkan_GLSLC_EXECUTABLE} -fshader-stage=compute --target-env=vulkan1.3 -O -mfmt=num
-                -o ${out_sp} ${CMAKE_CURRENT_SOURCE_DIR}/dpw_settle_probe.comp
-        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/dpw_settle_probe.comp
-        COMMENT "glslc dpw_settle_probe.comp")
-    list(APPEND DPW_SPV_INCS ${out_sp})
+    foreach (kernel dpw_settle_probe lpn_sparse_add lpn_probe_dots lpn_sparse_corr lpn_denoise_ops)
+        set(out_sp ${CMAKE_CURRENT_BINARY_DIR}/${kernel}.spv.inc)
+        add_custom_command(OUTPUT ${out_sp}
+            COMMAND ${Vulkan_GLSLC_EXECUTABLE} -fshader-stage=compute --target-env=vulkan1.2 -O -mfmt=num
+                    -o ${out_sp} ${CMAKE_CURRENT_SOURCE_DIR}/${kernel}.comp
+            DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/${kernel}.comp
+            COMMENT "glslc ${kernel}.comp")
+        list(APPEND DPW_SPV_INCS ${out_sp})
+    endforeach()
     list(APPEND DPW_SOURCES dark-pouw-vulkan.cpp ${DPW_SPV_INCS})
 endif()
 if (DPW_GPU STREQUAL "metal")

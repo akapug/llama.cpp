@@ -4707,26 +4707,55 @@ void lpn_job::commit(header & h, const registered_ptq1_weight & weight) {
     h.root = job_root31(a_tree.root(), weight, m);
 }
 
-lpn_operands lpn_prepare(const lpn_job & job, const header & h) {
+lpn_operands lpn_prepare(const lpn_job & job, const header & h, gpu_ctx * g) {
     const auto m = job.m, k = job.k, n = job.n;
     GGML_ASSERT(lpn_shape(m, k, n) && job.a.size() == size_t(m * k));
+    const int64_t kt = k / R;
     std::vector<uint32_t> el(row_tiles(m) * R * R);
     parallel_for(row_tiles(m), [&](int64_t i) {
         auto b = noise31(h, EL, i);
         std::copy(b.begin(), b.end(), el.begin() + i * R * R);
     });
     lpn_operands op;
+    op.el.assign(el.begin(), el.begin() + m * R);
+    op.er.resize(R * k);
+    op.fr.resize(R * n);
+#ifdef DPW_HAVE_GPU
+    if (g) {
+        std::vector<uint32_t> er_blocks((size_t) kt * R * R);
+        std::vector<uint32_t> fl_blocks((size_t) kt * R * R);
+        parallel_for(kt + n / R, [&](int64_t l) {
+            if (l >= kt) {
+                int j = (int) (l - kt);
+                auto fr = noise31(h, FR, j);
+                for (int z = 0; z < R; ++z) std::copy_n(&fr[z * R], R, &op.fr[z * n + j * R]);
+                return;
+            }
+            auto er = noise31(h, ER, (int) l), fl = noise31(h, FL, (int) l);
+            std::copy(er.begin(), er.end(), er_blocks.begin() + (size_t) l * R * R);
+            std::copy(fl.begin(), fl.end(), fl_blocks.begin() + (size_t) l * R * R);
+            for (int u = 0; u < R; ++u) std::copy_n(&er[u * R], R, &op.er[u * k + l * R]);
+        });
+        std::string err;
+        if (!gpu_lpn_prepare_slabs(g, m, k, job.a.data(), op.el.data(), er_blocks.data(), fl_blocks.data(), op.a1, op.pl, nullptr, err)) {
+            throw std::runtime_error(err);
+        }
+        return op;
+    }
+#else
+    (void) g;
+#endif
     op.a1.resize(m * k);
     op.pl.resize(m * k);
-    op.fr.resize(R * n);
-    parallel_for(k / R + n / R, [&](int64_t l) {
-        if (l >= k / R) {
-            int j = l - k / R;
+    parallel_for(kt + n / R, [&](int64_t l) {
+        if (l >= kt) {
+            int j = (int) (l - kt);
             auto fr = noise31(h, FR, j);
             for (int z = 0; z < R; ++z) std::copy_n(&fr[z * R], R, &op.fr[z * n + j * R]);
             return;
         }
-        auto er = noise31(h, ER, l), fl = noise31(h, FL, l);
+        auto er = noise31(h, ER, (int) l), fl = noise31(h, FL, (int) l);
+        for (int u = 0; u < R; ++u) std::copy_n(&er[u * R], R, &op.er[u * k + l * R]);
         for (int64_t i = 0; i < m; ++i) {
             const int64_t off = i * k + l * R;
             product31(&el[i * R], 1, er.data(), R, R, &op.a1[off], R);
@@ -4892,34 +4921,30 @@ bool lpn_verify(const header & h, int64_t m, const registered_ptq1_weight & w, c
 lpn_result lpn_solve(const lpn_job & job, const header & h, const tern_weight & w, const lpn_operands & op, int64_t rows, uint64_t target,
                      gpu_ctx * g, gpu_weight * gw) {
     lpn_result out;
-    lpn_gemm_fn denoise;
     const double start = now_ms();
 #ifdef DPW_HAVE_GPU
-    if (g) {
-        gpu_run timing;
+    if (g && gw) {
+        double mine_gpu = 0, den_gpu = 0;
         std::string err;
-        if (!gpu_lpn_mine(g, gw, job.m, job.k, job.n, h, op.a1.data(), op.pl.data(), op.fr.data(), target, GPU_HASH, rows, out.y, out.stats,
-                          timing, err))
+        const uint32_t * el_ptr = op.el.size() >= (size_t) rows * R ? op.el.data() : nullptr;
+        const uint32_t * er_ptr = op.er.size() == (size_t) R * (size_t) job.k ? op.er.data() : nullptr;
+        if (!gpu_lpn_solve_and_denoise(g, gw, job.m, job.k, job.n, rows, h, job.a.data(), op.a1.data(), op.pl.data(),
+                                       op.fr.data(), el_ptr, er_ptr, target, out.y, out.stats, mine_gpu, den_gpu, err)) {
             throw std::runtime_error(err);
-        out.kernel_ms = timing.gpu_ms;
-        denoise = [&](const uint32_t * d, int64_t m, int64_t t, std::vector<uint32_t> & dw) {
-            gpu_run run;
-            mine_stats ignored;
-            std::string why;
-            if (!gpu_lpn_mine(g, gw, m, job.k, job.n, h, d, nullptr, nullptr, 0, GPU_WONLY, t, dw, ignored, run, why)) {
-                throw std::runtime_error(why);
-            }
-        };
-    } else
-#endif
-    {
-        (void)g;
-        (void)gw;
-        lpn_mine_cpu(job, h, w, op, target, out.y, out.stats);
+        }
+        const double total_wall = now_ms() - start;
+        out.kernel_ms = mine_gpu;
+        out.denoise_ms = den_gpu;
+        out.mine_ms = std::max(mine_gpu, total_wall - den_gpu);
+        return out;
     }
+#endif
+    (void) g;
+    (void) gw;
+    lpn_mine_cpu(job, h, w, op, target, out.y, out.stats);
     out.mine_ms = now_ms() - start;
     const double t0 = now_ms();
-    lpn_denoise(job, w, op, rows, out.y, denoise);
+    lpn_denoise(job, w, op, rows, out.y);
     out.denoise_ms = now_ms() - t0;
     return out;
 }
@@ -4946,13 +4971,26 @@ lpn_profile lpn_parameters(int64_t k, security_level sec) {
     return p;
 }
 
-lpn_basis::lpn_basis(int64_t width, const digest & seed) : k(width) {
+lpn_basis::lpn_basis(int64_t width, const digest & seed, gpu_ctx * g) : k(width) {
     if (!lpn_shape(SUB, k, R) || k <= 2 * LPN_DIM) throw std::invalid_argument("invalid LPN basis dimension");
     lt.resize(LPN_DIM * k);
     parallel_for(LPN_DIM, [&](int64_t i) {
         auto st = ts(ds::KEYGEN).absorb(seed.data(), 32).absorb("lpn_mask/L", 10).absorb_u32(k).absorb_u32(LPN_DIM).absorb_u32(i).reader();
         for (int z = 0; z < k; ++z) lt[i * k + z] = st.next_below(M31);
     });
+#ifdef DPW_HAVE_GPU
+    if (g) {
+        std::string err;
+        g_lt = gpu_m31_upload(g, lt.data(), lt.size(), err);
+        if (!g_lt) throw std::runtime_error("LPN basis GPU upload failed: " + err);
+    }
+#endif
+}
+
+lpn_basis::~lpn_basis() {
+#ifdef DPW_HAVE_GPU
+    if (g_lt) gpu_m31_free(g_lt);
+#endif
 }
 
 namespace {
@@ -5014,8 +5052,9 @@ std::array<uint64_t, 3> lift_shared31(const std::array<uint32_t, 3> & x, int dea
 }
 } // namespace
 
-lpn_weight::lpn_weight(const tern_weight & w, security_level sec, const lpn_basis & pub, const digest & seed, const hint_gemm_fn & gpu)
-    : k(w.k), n(w.n), profile(lpn_parameters(w.k, sec)), basis(pub), weight(w) {
+lpn_weight::lpn_weight(const tern_weight & w, security_level sec, const lpn_basis & pub, const digest & seed,
+                       const hint_gemm_fn & gpu, gpu_ctx * g, gpu_weight * gw)
+    : k(w.k), n(w.n), profile(lpn_parameters(w.k, sec)), basis(pub), weight(w), g_ctx(g), g_weight(gw) {
     if (k != pub.k || !lpn_shape(SUB, k, n) || !w.blocks || (!w.q.empty() && w.q.size() != size_t(n * (k / R))) ||
         std::find(w.q.begin(), w.q.end(), INT8_MIN) != w.q.end())
         throw std::invalid_argument("invalid LPN weight");
@@ -5071,6 +5110,30 @@ lpn_weight::lpn_weight(const tern_weight & w, security_level sec, const lpn_basi
             for (int z = 0; z < 4; ++z)
                 for (int i = 0; i < R; ++i) wprobe[p][z * k + l * R + i] = signed31(sums[p][z][i]);
     });
+#ifdef DPW_HAVE_GPU
+    if (g_ctx && g_weight && basis.g_lt) {
+        std::string err;
+        g_ltw = gpu_m31_upload(g_ctx, ltw.data(), ltw.size(), err);
+        if (!g_ltw) throw std::runtime_error("LPN hint GPU upload failed: " + err);
+        std::vector<uint32_t> wp_flat((size_t) 12 * (size_t) k);
+        for (int p = 0; p < 3; ++p) {
+            std::copy(wprobe[p].begin(), wprobe[p].end(), wp_flat.begin() + (size_t) p * 4 * (size_t) k);
+        }
+        g_wprobe = gpu_m31_upload(g_ctx, wp_flat.data(), wp_flat.size(), err);
+        if (!g_wprobe) {
+            gpu_m31_free(g_ltw);
+            g_ltw = nullptr;
+            throw std::runtime_error("LPN wprobe GPU upload failed: " + err);
+        }
+    }
+#endif
+}
+
+lpn_weight::~lpn_weight() {
+#ifdef DPW_HAVE_GPU
+    if (g_ltw) gpu_m31_free(g_ltw);
+    if (g_wprobe) gpu_m31_free(g_wprobe);
+#endif
 }
 
 lpn_batch lpn_weight::mask(const int32_t * x, int64_t rows) {
@@ -5082,6 +5145,51 @@ lpn_batch lpn_weight::mask(const int32_t * x, int64_t rows) {
     batch.id = ++sequence;
     batch.binding = binding;
     batch.owner = this;
+#ifdef DPW_HAVE_GPU
+    if (g_ctx && g_weight && g_ltw && g_wprobe && basis.g_lt) {
+        const int64_t total_rows = 3 * rows;
+        const int64_t te = profile.errors;
+        std::vector<uint32_t> h_all((size_t) total_rows * LPN_DIM);
+        std::vector<uint32_t> err_pos((size_t) total_rows * (size_t) te);
+        std::vector<uint32_t> err_val((size_t) total_rows * (size_t) te);
+        parallel_for(total_rows, [&](int64_t idx) {
+            const int c = (int) (idx / rows);
+            const int64_t i = idx % rows;
+            auto st = lpn_stream(custodian_seed[c], "lpn/custodian/mask", sequence, (uint32_t) i, (uint32_t) c);
+            uint32_t * hp = &h_all[(size_t) idx * LPN_DIM];
+            for (int z = 0; z < LPN_DIM; ++z) hp[z] = (uint32_t) st.next_below(M31);
+            std::vector<uint64_t> seen((size_t) (k + 63) / 64, 0);
+            std::vector<std::pair<uint32_t, uint32_t>> pairs;
+            pairs.reserve((size_t) te);
+            while ((int64_t) pairs.size() < te) {
+                const uint32_t pos = (uint32_t) st.next_below((uint64_t) k);
+                const uint64_t bit = 1ULL << (pos & 63u);
+                if (seen[pos >> 6] & bit) continue;
+                seen[pos >> 6] |= bit;
+                pairs.push_back({pos, (uint32_t) (1 + st.next_below(M31 - 1))});
+            }
+            std::sort(pairs.begin(), pairs.end(), [](const auto & a, const auto & b) { return a.first < b.first; });
+            uint32_t * pp = &err_pos[(size_t) idx * (size_t) te];
+            uint32_t * vp = &err_val[(size_t) idx * (size_t) te];
+            for (int64_t s = 0; s < te; ++s) {
+                pp[s] = pairs[(size_t) s].first;
+                vp[s] = pairs[(size_t) s].second;
+            }
+        });
+        gpu_lpn_mask_in in{rows, k, n, te, x, h_all.data(), err_pos.data(), err_val.data()};
+        gpu_lpn_mask_out out;
+        std::string err;
+        if (!gpu_lpn_mask_and_correct(g_ctx, g_weight, basis.g_lt, g_ltw, g_wprobe, in, out, err)) {
+            throw std::runtime_error("GPU LPN mask failed: " + err);
+        }
+        batch.masked = std::move(out.masked);
+        batch.correction = std::move(out.correction);
+        batch.dots = std::move(out.dots);
+        batch.gpu_ms = out.gpu_ms;
+        pending = true;
+        return batch;
+    }
+#endif
     batch.masked.assign(rows * k, 0);
     for (auto & v : batch.correction) v.resize(rows * n);
     for (auto & v : batch.dots) v.assign(rows * 4, 0);
@@ -5152,15 +5260,21 @@ bool lpn_weight::settle(lpn_batch && batch, const std::vector<uint32_t> & y, cml
         return false;
     }
     const int64_t rows = count / n;
-    for (int p = 0; p < 3; ++p)
-        for (int z = 0; z < 4; ++z) {
-            for (int64_t i = 0; i < rows; ++i) {
+    std::atomic<bool> probes_ok{true};
+    parallel_for(rows, [&](int64_t i) {
+        if (!probes_ok.load(std::memory_order_relaxed)) return;
+        for (int p = 0; p < 3; ++p)
+            for (int z = 0; z < 4; ++z) {
                 if (dot31(&y[i * n], &probe[p][z * n], n) != batch.dots[p][4 * i + z]) {
-                    retired = true;
-                    return false;
+                    probes_ok.store(false, std::memory_order_relaxed);
+                    return;
                 }
             }
-        }
+    });
+    if (!probes_ok.load(std::memory_order_relaxed)) {
+        retired = true;
+        return false;
+    }
     if (sealed)
         for (auto & v : sealed->z) v.resize(count);
     if (clear) clear->resize(count);

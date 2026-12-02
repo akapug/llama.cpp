@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+// Add one custodian's distinct sparse errors into masked[rows x K] (mod M31).
+
+#version 450
+
+#define M31 0x7FFFFFFFu
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Args {
+    uint rows;
+    uint K;
+    uint t_errors;
+    uint custodian_c;
+} args;
+
+layout(std430, binding = 0) readonly buffer BufPos { uint err_pos[]; };
+layout(std430, binding = 1) readonly buffer BufVal { uint err_val[]; };
+layout(std430, binding = 2) buffer BufMasked       { uint masked[];  };
+
+uint add31(uint a, uint b) {
+    uint s = a + b;
+    return s >= M31 ? (s - M31) : s;
+}
+
+void main() {
+    const uint gid = gl_GlobalInvocationID.x;
+    const uint total = args.rows * args.t_errors;
+    if (gid >= total) return;
+    const uint row = gid / args.t_errors;
+    const uint s = gid - row * args.t_errors;
+    const uint eidx = (args.custodian_c * args.rows + row) * args.t_errors + s;
+    const uint dst = row * args.K + err_pos[eidx];
+    masked[dst] = add31(masked[dst], err_val[eidx]);
+}

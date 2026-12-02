@@ -103,4 +103,51 @@ bool gpu_weight_probe_products(gpu_ctx * ctx, gpu_weight * gw, int nprobe, const
 bool gpu_int8_gemm(gpu_ctx * ctx, gpu_weight * gw, const int8_t * a, int64_t rows,
                    std::vector<int32_t> & out, double * gpu_ms, std::string & err);
 
+// GPU-resident M31 matrix buffer (uint32_t residues in [0, M31)) for L^T, L^T W, and Wprobe.
+struct gpu_m31_buf;
+gpu_m31_buf * gpu_m31_upload(gpu_ctx * ctx, const uint32_t * data, size_t count, std::string & err);
+void gpu_m31_free(gpu_m31_buf * buf);
+
+struct gpu_lpn_mask_in {
+    int64_t rows = 0;
+    int64_t k = 0;
+    int64_t n = 0;
+    int64_t t_errors = 0;
+    const int32_t  * x = nullptr;       // rows x K in [-128, 127]
+    const uint32_t * h_all = nullptr;   // (3 * rows) x LPN_DIM in [0, M31)
+    const uint32_t * err_pos = nullptr; // (3 * rows) x t_errors in [0, K)
+    const uint32_t * err_val = nullptr; // (3 * rows) x t_errors in [1, M31)
+};
+
+struct gpu_lpn_mask_out {
+    std::vector<uint32_t> masked;                    // rows x K
+    std::array<std::vector<uint32_t>, 3> correction; // 3 x (rows x N)
+    std::array<std::vector<uint32_t>, 3> dots;       // 3 x (rows x 4)
+    double gpu_ms = 0;
+    double wall_ms = 0;
+};
+
+// GPU-resident M31 LPN mask expansion, sparse-parity correction, and probe dot products.
+bool gpu_lpn_mask_and_correct(gpu_ctx * ctx, gpu_weight * gw,
+                              const gpu_m31_buf * lt_buf, const gpu_m31_buf * ltw_buf, const gpu_m31_buf * wprobe_buf,
+                              const gpu_lpn_mask_in & in, gpu_lpn_mask_out & out, std::string & err);
+
+// GPU M31 block-slab preparation: A' = A + E_L * E_R (mod M31), P_l = A'_l * F_{L,l} (mod M31).
+bool gpu_lpn_prepare_slabs(gpu_ctx * ctx, int64_t m, int64_t k,
+                           const uint32_t * a, const uint32_t * el, const uint32_t * er_blocks, const uint32_t * fl_blocks,
+                           std::vector<uint32_t> & a1, std::vector<uint32_t> & pl,
+                           double * gpu_ms, std::string & err);
+
+// GPU-resident LPN mining and exact denoise to Y = A * W (mod M31).
+bool gpu_lpn_solve_and_denoise(gpu_ctx * ctx, gpu_weight * gw, int64_t m, int64_t k, int64_t n, int64_t rows,
+                               const header & h, const uint32_t * a, const uint32_t * a1, const uint32_t * pl,
+                               const uint32_t * fr, const uint32_t * el, const uint32_t * er,
+                               uint64_t target, std::vector<uint32_t> & y, mine_stats & st,
+                               double & mine_gpu_ms, double & denoise_gpu_ms, std::string & err);
+
+// General GPU exact M31 matrix product: C[M x N] = A[M x K] * B[K x N] (mod M31).
+bool gpu_m31_gemm(gpu_ctx * ctx, int64_t m, int64_t k, int64_t n,
+                  const uint32_t * a, const uint32_t * b, std::vector<uint32_t> & c,
+                  double * gpu_ms, std::string & err);
+
 } // namespace dpw

@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+// LPN GPU denoise helper ops:
+//   mode 0: out[row * 128 + z] = sum_{l=0..kt-1} a[row * K + l * 128 + z] (mod M31)
+//   mode 1: out[gid] = sub31(a[gid], b[gid]) (mod M31)
+
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+
+#define M31 0x7FFFFFFFu
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Args {
+    uint count;
+    uint K;
+    uint kt;
+    uint mode;
+} args;
+
+layout(std430, binding = 0) readonly buffer BufA { uint a[]; };
+layout(std430, binding = 1) readonly buffer BufB { uint b[]; };
+layout(std430, binding = 2) buffer BufOut        { uint out_[]; };
+
+uint red31_u64(uint64_t u) {
+    uint64_t r = (u & 0x7FFFFFFFUL) + (u >> 31);
+    r = (r & 0x7FFFFFFFUL) + (r >> 31);
+    uint ru = uint(r);
+    return ru >= M31 ? (ru - M31) : ru;
+}
+
+uint sub31(uint x, uint y) {
+    return x >= y ? (x - y) : (M31 - y + x);
+}
+
+void main() {
+    const uint gid = gl_GlobalInvocationID.x;
+    if (gid >= args.count) return;
+    if (args.mode == 0u) {
+        const uint row = gid >> 7;
+        const uint z = gid & 127u;
+        const uint base = row * args.K + z;
+        uint64_t acc = 0UL;
+        for (uint l = 0u; l < args.kt; ++l) {
+            acc += uint64_t(a[base + l * 128u]);
+        }
+        out_[gid] = red31_u64(acc);
+    } else {
+        out_[gid] = sub31(a[gid], b[gid]);
+    }
+}

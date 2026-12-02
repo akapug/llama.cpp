@@ -81,6 +81,30 @@ const uint32_t SPV_LIFT_SCALAR[] = {
 const uint32_t SPV_SETTLE_PROBE[] = {
 #include "dpw_settle_probe.spv.inc"
 };
+const uint32_t SPV_LPN_GEMM_DOT4[] = {
+#include "lpn_m31_gemm_dot4.spv.inc"
+};
+const uint32_t SPV_LPN_GEMM_SCALAR[] = {
+#include "lpn_m31_gemm_scalar.spv.inc"
+};
+const uint32_t SPV_LPN_SLAB_DOT4[] = {
+#include "lpn_slab_gemm_dot4.spv.inc"
+};
+const uint32_t SPV_LPN_SLAB_SCALAR[] = {
+#include "lpn_slab_gemm_scalar.spv.inc"
+};
+const uint32_t SPV_LPN_SPARSE_ADD[] = {
+#include "lpn_sparse_add.spv.inc"
+};
+const uint32_t SPV_LPN_PROBE_DOTS[] = {
+#include "lpn_probe_dots.spv.inc"
+};
+const uint32_t SPV_LPN_SPARSE_CORR[] = {
+#include "lpn_sparse_corr.spv.inc"
+};
+const uint32_t SPV_LPN_DENOISE_OPS[] = {
+#include "lpn_denoise_ops.spv.inc"
+};
 struct spv_ref {
     const uint32_t * code;
     size_t bytes;
@@ -104,6 +128,14 @@ const spv_ref SPV_LIFT[2] = {
     {SPV_LIFT_SCALAR, sizeof(SPV_LIFT_SCALAR)},
     {SPV_LIFT_DOT4, sizeof(SPV_LIFT_DOT4)},
 };
+const spv_ref SPV_LPN_GEMM[2] = {
+    {SPV_LPN_GEMM_SCALAR, sizeof(SPV_LPN_GEMM_SCALAR)},
+    {SPV_LPN_GEMM_DOT4, sizeof(SPV_LPN_GEMM_DOT4)},
+};
+const spv_ref SPV_LPN_SLAB[2] = {
+    {SPV_LPN_SLAB_SCALAR, sizeof(SPV_LPN_SLAB_SCALAR)},
+    {SPV_LPN_SLAB_DOT4, sizeof(SPV_LPN_SLAB_DOT4)},
+};
 
 constexpr uint32_t N_BIND = 8;
 constexpr uint32_t N_BIND_LIFT = 4;
@@ -111,6 +143,8 @@ constexpr uint32_t N_BIND_SETTLE = 6;
 constexpr uint32_t PUSH_BYTES = 48;
 constexpr uint32_t PUSH_BYTES_LIFT = 32;
 constexpr uint32_t PUSH_BYTES_SETTLE = 32;
+constexpr uint32_t PUSH_BYTES_16 = 16;
+constexpr uint32_t PUSH_BYTES_32 = 32;
 constexpr uint32_t F_Q = 4, F_WONLY = 16;
 constexpr int NH_KEY_WORDS = 64 + 4 * 3;
 constexpr uint64_t VK_P61 = (1ULL << 61) - (1ULL << 54) + 1ULL;
@@ -190,8 +224,29 @@ struct gpu_ctx {
     VkFence s_fence = VK_NULL_HANDLE;
     VkQueryPool s_qpool = VK_NULL_HANDLE;
     buf s_up, s_dev_in, s_dev_out, s_down;
+    // GPU-resident M31 LPN pipelines & state
+    VkShaderModule sh_lpn_gemm = VK_NULL_HANDLE, sh_lpn_slab = VK_NULL_HANDLE, sh_lpn_sadd = VK_NULL_HANDLE;
+    VkShaderModule sh_lpn_dots = VK_NULL_HANDLE, sh_lpn_scorr = VK_NULL_HANDLE, sh_lpn_dops = VK_NULL_HANDLE;
+    VkDescriptorSetLayout dsl_lpn_gemm = VK_NULL_HANDLE, dsl_lpn_slab = VK_NULL_HANDLE, dsl_lpn_sadd = VK_NULL_HANDLE;
+    VkDescriptorSetLayout dsl_lpn_dots = VK_NULL_HANDLE, dsl_lpn_scorr = VK_NULL_HANDLE, dsl_lpn_dops = VK_NULL_HANDLE;
+    VkPipelineLayout pl_lpn_gemm = VK_NULL_HANDLE, pl_lpn_slab = VK_NULL_HANDLE, pl_lpn_sadd = VK_NULL_HANDLE;
+    VkPipelineLayout pl_lpn_dots = VK_NULL_HANDLE, pl_lpn_scorr = VK_NULL_HANDLE, pl_lpn_dops = VK_NULL_HANDLE;
+    VkPipeline pipe_lpn_gemm = VK_NULL_HANDLE, pipe_lpn_slab = VK_NULL_HANDLE, pipe_lpn_sadd = VK_NULL_HANDLE;
+    VkPipeline pipe_lpn_dots = VK_NULL_HANDLE, pipe_lpn_scorr = VK_NULL_HANDLE, pipe_lpn_dops = VK_NULL_HANDLE;
+    VkDescriptorSet l_gemm_dset[2] = {}, l_slab_dset[2] = {}, l_dops_dset[2] = {}, l_mine_dset[2] = {};
+    VkDescriptorSet l_sadd_dset = VK_NULL_HANDLE, l_dots_dset = VK_NULL_HANDLE, l_scorr_dset = VK_NULL_HANDLE;
+    VkCommandBuffer l_cb = VK_NULL_HANDLE;
+    VkFence l_fence = VK_NULL_HANDLE;
+    VkQueryPool l_qpool = VK_NULL_HANDLE;
+    buf l_up, l_down, l_dev_in, l_dev_out, l_dev_aux;
     buf dummy;
     std::string desc;
+};
+
+struct gpu_m31_buf {
+    buf dev;
+    size_t count = 0;
+    gpu_ctx * ctx = nullptr;
 };
 
 struct gpu_weight {
@@ -362,17 +417,52 @@ bool vk_has_compute_ts(VkPhysicalDevice phys, uint32_t * out_qfam = nullptr) {
     return false;
 }
 
-} // namespace
+bool vk_has_inst_ext(const char * name) {
+    uint32_t n = 0;
+    vkEnumerateInstanceExtensionProperties(nullptr, &n, nullptr);
+    std::vector<VkExtensionProperties> exts(n);
+    if (n > 0) vkEnumerateInstanceExtensionProperties(nullptr, &n, exts.data());
+    for (const auto & e : exts) {
+        if (strcmp(e.extensionName, name) == 0) return true;
+    }
+    return false;
+}
 
-std::vector<gpu_device_info> gpu_list_devices(std::string & err) {
-    std::vector<gpu_device_info> out;
+bool vk_has_dev_ext(VkPhysicalDevice phys, const char * name) {
+    uint32_t n = 0;
+    vkEnumerateDeviceExtensionProperties(phys, nullptr, &n, nullptr);
+    std::vector<VkExtensionProperties> exts(n);
+    if (n > 0) vkEnumerateDeviceExtensionProperties(phys, nullptr, &n, exts.data());
+    for (const auto & e : exts) {
+        if (strcmp(e.extensionName, name) == 0) return true;
+    }
+    return false;
+}
+
+VkResult vk_create_inst(VkInstance * inst) {
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.pApplicationName = "dark-pouw";
     app.apiVersion = VK_API_VERSION_1_3;
     VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ici.pApplicationInfo = &app;
+    std::vector<const char *> exts;
+#ifdef VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME
+    if (vk_has_inst_ext(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME)) {
+        exts.push_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
+        ici.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+    }
+#endif
+    ici.enabledExtensionCount = (uint32_t) exts.size();
+    ici.ppEnabledExtensionNames = exts.empty() ? nullptr : exts.data();
+    return vkCreateInstance(&ici, nullptr, inst);
+}
+
+} // namespace
+
+std::vector<gpu_device_info> gpu_list_devices(std::string & err) {
+    std::vector<gpu_device_info> out;
     VkInstance inst = VK_NULL_HANDLE;
-    VkResult r = vkCreateInstance(&ici, nullptr, &inst);
+    VkResult r = vk_create_inst(&inst);
     if (r != VK_SUCCESS) {
         err = vkerr("vkCreateInstance", r);
         return out;
@@ -386,7 +476,9 @@ std::vector<gpu_device_info> gpu_list_devices(std::string & err) {
         vkGetPhysicalDeviceProperties(devs[i], &props);
         VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
         VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
-        f2.pNext = &f13;
+        const bool has_vk13 = props.apiVersion >= VK_API_VERSION_1_3;
+        const bool has_vk12 = props.apiVersion >= VK_API_VERSION_1_2;
+        if (has_vk13) f2.pNext = &f13;
         vkGetPhysicalDeviceFeatures2(devs[i], &f2);
         gpu_device_info info;
         info.index = (int) i;
@@ -395,12 +487,11 @@ std::vector<gpu_device_info> gpu_list_devices(std::string & err) {
         info.type = vk_type_name(props.deviceType);
         info.vram_mb = vk_vram_mb(devs[i]);
         info.shader_int64 = f2.features.shaderInt64 != VK_FALSE;
-        info.shader_dot4 = f13.shaderIntegerDotProduct != VK_FALSE;
+        info.shader_dot4 = has_vk13 && f13.shaderIntegerDotProduct != VK_FALSE;
         const bool is_sw = vk_is_cpu_or_sw(props);
-        const bool has_vk13 = props.apiVersion >= VK_API_VERSION_1_3;
         const bool has_q = vk_has_compute_ts(devs[i]);
-        info.supported = has_vk13 && info.shader_int64 && has_q && !is_sw;
-        if (!has_vk13) info.note = "needs Vulkan 1.3";
+        info.supported = has_vk12 && info.shader_int64 && has_q && !is_sw;
+        if (!has_vk12) info.note = "needs Vulkan 1.2+";
         else if (!info.shader_int64) info.note = "no shaderInt64";
         else if (!has_q) info.note = "no compute queue with timestamps";
         else if (is_sw) info.note = "CPU/software (refused unless DPW_VK_DEVICE forces it)";
@@ -420,12 +511,7 @@ gpu_ctx * gpu_init(std::string & err) {
         gpu_free(c);
         return nullptr;
     };
-    VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
-    app.pApplicationName = "dark-pouw";
-    app.apiVersion = VK_API_VERSION_1_3;
-    VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
-    ici.pApplicationInfo = &app;
-    VkResult r = vkCreateInstance(&ici, nullptr, &c->inst);
+    VkResult r = vk_create_inst(&c->inst);
     if (r != VK_SUCCESS) return fail(vkerr("vkCreateInstance", r));
     uint32_t nd = 0;
     vkEnumeratePhysicalDevices(c->inst, &nd, nullptr);
@@ -445,10 +531,8 @@ gpu_ctx * gpu_init(std::string & err) {
     } else {
         auto device_ready = [&](VkPhysicalDevice ph, VkPhysicalDeviceProperties & pr) -> bool {
             vkGetPhysicalDeviceProperties(ph, &pr);
-            if (vk_is_cpu_or_sw(pr) || pr.apiVersion < VK_API_VERSION_1_3) return false;
-            VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+            if (vk_is_cpu_or_sw(pr) || pr.apiVersion < VK_API_VERSION_1_2) return false;
             VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
-            f2.pNext = &f13;
             vkGetPhysicalDeviceFeatures2(ph, &f2);
             return f2.features.shaderInt64 && vk_has_compute_ts(ph);
         };
@@ -470,17 +554,18 @@ gpu_ctx * gpu_init(std::string & err) {
     c->phys = devs[(size_t) pick];
     VkPhysicalDeviceProperties props{};
     vkGetPhysicalDeviceProperties(c->phys, &props);
-    if (props.apiVersion < VK_API_VERSION_1_3) return fail(std::string(props.deviceName) + ": Vulkan 1.3 required");
+    if (props.apiVersion < VK_API_VERSION_1_2) return fail(std::string(props.deviceName) + ": Vulkan 1.2+ required");
+    const bool has_vk13 = props.apiVersion >= VK_API_VERSION_1_3;
     vkGetPhysicalDeviceMemoryProperties(c->phys, &c->memp);
     c->ts_period_ns = props.limits.timestampPeriod;
     c->ssbo_align = std::max<VkDeviceSize>(props.limits.minStorageBufferOffsetAlignment, 256);
 
     VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
-    f2.pNext = &f13;
+    if (has_vk13) f2.pNext = &f13;
     vkGetPhysicalDeviceFeatures2(c->phys, &f2);
     if (!f2.features.shaderInt64) return fail(std::string(props.deviceName) + ": shaderInt64 not supported");
-    c->dot4 = f13.shaderIntegerDotProduct && getenv("DPW_VK_SCALAR") == nullptr;
+    c->dot4 = has_vk13 && f13.shaderIntegerDotProduct && getenv("DPW_VK_SCALAR") == nullptr;
 
     uint32_t qi_u = 0;
     if (!vk_has_compute_ts(c->phys, &qi_u)) return fail("no compute queue with timestamps");
@@ -493,12 +578,18 @@ gpu_ctx * gpu_init(std::string & err) {
     VkPhysicalDeviceVulkan13Features e13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     e13.shaderIntegerDotProduct = c->dot4 ? VK_TRUE : VK_FALSE;
     VkPhysicalDeviceFeatures2 e2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
-    e2.pNext = &e13;
+    if (has_vk13) e2.pNext = &e13;
     e2.features.shaderInt64 = VK_TRUE;
+    std::vector<const char *> dev_exts;
+    if (vk_has_dev_ext(c->phys, "VK_KHR_portability_subset")) {
+        dev_exts.push_back("VK_KHR_portability_subset");
+    }
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     dci.pNext = &e2;
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
+    dci.enabledExtensionCount = (uint32_t) dev_exts.size();
+    dci.ppEnabledExtensionNames = dev_exts.empty() ? nullptr : dev_exts.data();
     r = vkCreateDevice(c->phys, &dci, nullptr, &c->dev);
     if (r != VK_SUCCESS) return fail(vkerr("vkCreateDevice", r));
     vkGetDeviceQueue(c->dev, c->qfam, 0, &c->queue);
@@ -572,9 +663,31 @@ gpu_ctx * gpu_init(std::string & err) {
     if (!make_simple_pipe(N_BIND_SETTLE, PUSH_BYTES_SETTLE, spv_sp, c->dsl_settle, c->playout_settle, c->sh_settle, c->pipe_settle)) {
         return fail("failed to build dpw_settle_probe pipeline");
     }
+    if (!make_simple_pipe(4, PUSH_BYTES_16, SPV_LPN_GEMM[c->dot4], c->dsl_lpn_gemm, c->pl_lpn_gemm, c->sh_lpn_gemm, c->pipe_lpn_gemm)) {
+        return fail("failed to build lpn_m31_gemm pipeline");
+    }
+    if (!make_simple_pipe(4, PUSH_BYTES_16, SPV_LPN_SLAB[c->dot4], c->dsl_lpn_slab, c->pl_lpn_slab, c->sh_lpn_slab, c->pipe_lpn_slab)) {
+        return fail("failed to build lpn_slab_gemm pipeline");
+    }
+    const spv_ref spv_sadd{SPV_LPN_SPARSE_ADD, sizeof(SPV_LPN_SPARSE_ADD)};
+    if (!make_simple_pipe(3, PUSH_BYTES_16, spv_sadd, c->dsl_lpn_sadd, c->pl_lpn_sadd, c->sh_lpn_sadd, c->pipe_lpn_sadd)) {
+        return fail("failed to build lpn_sparse_add pipeline");
+    }
+    const spv_ref spv_dots{SPV_LPN_PROBE_DOTS, sizeof(SPV_LPN_PROBE_DOTS)};
+    if (!make_simple_pipe(3, PUSH_BYTES_16, spv_dots, c->dsl_lpn_dots, c->pl_lpn_dots, c->sh_lpn_dots, c->pipe_lpn_dots)) {
+        return fail("failed to build lpn_probe_dots pipeline");
+    }
+    const spv_ref spv_scorr{SPV_LPN_SPARSE_CORR, sizeof(SPV_LPN_SPARSE_CORR)};
+    if (!make_simple_pipe(5, PUSH_BYTES_32, spv_scorr, c->dsl_lpn_scorr, c->pl_lpn_scorr, c->sh_lpn_scorr, c->pipe_lpn_scorr)) {
+        return fail("failed to build lpn_sparse_corr pipeline");
+    }
+    const spv_ref spv_dops{SPV_LPN_DENOISE_OPS, sizeof(SPV_LPN_DENOISE_OPS)};
+    if (!make_simple_pipe(3, PUSH_BYTES_16, spv_dops, c->dsl_lpn_dops, c->pl_lpn_dops, c->sh_lpn_dops, c->pipe_lpn_dops)) {
+        return fail("failed to build lpn_denoise_ops pipeline");
+    }
 
-    const uint32_t total_sets = 2 + 2 * MAX_BATCH_PLANES + 2;
-    const uint32_t total_desc = (2 + 2 * MAX_BATCH_PLANES) * N_BIND + N_BIND_LIFT + N_BIND_SETTLE;
+    const uint32_t total_sets = 2 + 2 * MAX_BATCH_PLANES + 2 + 11;
+    const uint32_t total_desc = (2 + 2 * MAX_BATCH_PLANES) * N_BIND + N_BIND_LIFT + N_BIND_SETTLE + 49;
     VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, total_desc};
     VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dpi.maxSets = total_sets;
@@ -595,6 +708,14 @@ gpu_ctx * gpu_init(std::string & err) {
         if (!alloc_set(c->dsl, c->b_mine_dset[i]) || !alloc_set(c->dsl, c->b_den_dset[i])) return fail("vkAllocateDescriptorSets batch failed");
     }
     if (!alloc_set(c->dsl_lift, c->b_lift_dset) || !alloc_set(c->dsl_settle, c->s_dset)) return fail("vkAllocateDescriptorSets aux failed");
+    if (!alloc_set(c->dsl_lpn_gemm, c->l_gemm_dset[0]) || !alloc_set(c->dsl_lpn_gemm, c->l_gemm_dset[1]) ||
+        !alloc_set(c->dsl_lpn_slab, c->l_slab_dset[0]) || !alloc_set(c->dsl_lpn_slab, c->l_slab_dset[1]) ||
+        !alloc_set(c->dsl_lpn_dops, c->l_dops_dset[0]) || !alloc_set(c->dsl_lpn_dops, c->l_dops_dset[1]) ||
+        !alloc_set(c->dsl, c->l_mine_dset[0]) || !alloc_set(c->dsl, c->l_mine_dset[1]) ||
+        !alloc_set(c->dsl_lpn_sadd, c->l_sadd_dset) || !alloc_set(c->dsl_lpn_dots, c->l_dots_dset) ||
+        !alloc_set(c->dsl_lpn_scorr, c->l_scorr_dset)) {
+        return fail("vkAllocateDescriptorSets LPN failed");
+    }
 
     VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -621,6 +742,9 @@ gpu_ctx * gpu_init(std::string & err) {
     vkAllocateCommandBuffers(c->dev, &cbi, &c->s_cb);
     vkCreateFence(c->dev, &fci, nullptr, &c->s_fence);
     vkCreateQueryPool(c->dev, &qpi, nullptr, &c->s_qpool);
+    vkAllocateCommandBuffers(c->dev, &cbi, &c->l_cb);
+    vkCreateFence(c->dev, &fci, nullptr, &c->l_fence);
+    vkCreateQueryPool(c->dev, &qpi, nullptr, &c->l_qpool);
     if (!buf_ensure(c, c->dummy, 256, false, err)) return fail(err);
 
     c->desc = std::string(props.deviceName) + ", Vulkan " + std::to_string(VK_API_VERSION_MAJOR(props.apiVersion)) + "." +
@@ -638,9 +762,13 @@ void gpu_free(gpu_ctx * c) {
             if (sl.qpool) vkDestroyQueryPool(c->dev, sl.qpool, nullptr);
             if (sl.fence) vkDestroyFence(c->dev, sl.fence, nullptr);
         }
-        for (buf * b : {&c->up, &c->dummy, &c->b_up, &c->b_dev_in, &c->b_dev_out, &c->b_down, &c->s_up, &c->s_dev_in, &c->s_dev_out, &c->s_down}) {
+        for (buf * b : {&c->up, &c->dummy, &c->b_up, &c->b_dev_in, &c->b_dev_out, &c->b_down,
+                        &c->s_up, &c->s_dev_in, &c->s_dev_out, &c->s_down,
+                        &c->l_up, &c->l_down, &c->l_dev_in, &c->l_dev_out, &c->l_dev_aux}) {
             buf_free(c, *b);
         }
+        if (c->l_qpool) vkDestroyQueryPool(c->dev, c->l_qpool, nullptr);
+        if (c->l_fence) vkDestroyFence(c->dev, c->l_fence, nullptr);
         if (c->b_qpool) vkDestroyQueryPool(c->dev, c->b_qpool, nullptr);
         if (c->b_fence) vkDestroyFence(c->dev, c->b_fence, nullptr);
         if (c->s_qpool) vkDestroyQueryPool(c->dev, c->s_qpool, nullptr);
@@ -653,14 +781,20 @@ void gpu_free(gpu_ctx * c) {
             if (c->pipe[v]) vkDestroyPipeline(c->dev, c->pipe[v], nullptr);
             if (c->shader[v]) vkDestroyShaderModule(c->dev, c->shader[v], nullptr);
         }
-        if (c->pipe_lift) vkDestroyPipeline(c->dev, c->pipe_lift, nullptr);
-        if (c->sh_lift) vkDestroyShaderModule(c->dev, c->sh_lift, nullptr);
-        if (c->playout_lift) vkDestroyPipelineLayout(c->dev, c->playout_lift, nullptr);
-        if (c->dsl_lift) vkDestroyDescriptorSetLayout(c->dev, c->dsl_lift, nullptr);
-        if (c->pipe_settle) vkDestroyPipeline(c->dev, c->pipe_settle, nullptr);
-        if (c->sh_settle) vkDestroyShaderModule(c->dev, c->sh_settle, nullptr);
-        if (c->playout_settle) vkDestroyPipelineLayout(c->dev, c->playout_settle, nullptr);
-        if (c->dsl_settle) vkDestroyDescriptorSetLayout(c->dev, c->dsl_settle, nullptr);
+        auto destroy_simple = [&](VkPipeline p, VkShaderModule s, VkPipelineLayout pl, VkDescriptorSetLayout dsl) {
+            if (p) vkDestroyPipeline(c->dev, p, nullptr);
+            if (s) vkDestroyShaderModule(c->dev, s, nullptr);
+            if (pl) vkDestroyPipelineLayout(c->dev, pl, nullptr);
+            if (dsl) vkDestroyDescriptorSetLayout(c->dev, dsl, nullptr);
+        };
+        destroy_simple(c->pipe_lift, c->sh_lift, c->playout_lift, c->dsl_lift);
+        destroy_simple(c->pipe_settle, c->sh_settle, c->playout_settle, c->dsl_settle);
+        destroy_simple(c->pipe_lpn_gemm, c->sh_lpn_gemm, c->pl_lpn_gemm, c->dsl_lpn_gemm);
+        destroy_simple(c->pipe_lpn_slab, c->sh_lpn_slab, c->pl_lpn_slab, c->dsl_lpn_slab);
+        destroy_simple(c->pipe_lpn_sadd, c->sh_lpn_sadd, c->pl_lpn_sadd, c->dsl_lpn_sadd);
+        destroy_simple(c->pipe_lpn_dots, c->sh_lpn_dots, c->pl_lpn_dots, c->dsl_lpn_dots);
+        destroy_simple(c->pipe_lpn_scorr, c->sh_lpn_scorr, c->pl_lpn_scorr, c->dsl_lpn_scorr);
+        destroy_simple(c->pipe_lpn_dops, c->sh_lpn_dops, c->pl_lpn_dops, c->dsl_lpn_dops);
         if (c->playout) vkDestroyPipelineLayout(c->dev, c->playout, nullptr);
         if (c->dsl) vkDestroyDescriptorSetLayout(c->dev, c->dsl, nullptr);
         vkDestroyDevice(c->dev, nullptr);
@@ -1328,6 +1462,666 @@ bool gpu_int8_gemm(gpu_ctx * c, gpu_weight * gw, const int8_t * a, int64_t rows,
     }
     out.resize((size_t) rows * (size_t) n);
     memcpy(out.data(), c->b_down.map, out_bytes);
+    return true;
+}
+
+static bool ensure_lpn_pipe(gpu_ctx * c, int var, std::string & err) {
+    if (c->lpn_pipe[var]) return true;
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(c->phys, &props);
+    const uint32_t tm = TM_ROWS[var];
+    const uint32_t shared = std::max(9u * 4u * 132u * 4u, std::min(tm, 64u) * 128u * 4u);
+    if (shared > props.limits.maxComputeSharedMemorySize ||
+            (tm == 128 ? 512u : 256u) > std::min(props.limits.maxComputeWorkGroupInvocations, props.limits.maxComputeWorkGroupSize[0])) {
+        err = "Vulkan workgroup limits are too small for this LPN tile";
+        return false;
+    }
+    const auto & spv = LPN_SPV[var][c->dot4];
+    VkShaderModuleCreateInfo sm{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    sm.codeSize = spv.bytes;
+    sm.pCode = spv.code;
+    VkShaderModule shader = VK_NULL_HANDLE;
+    auto r = vkCreateShaderModule(c->dev, &sm, nullptr, &shader);
+    if (r != VK_SUCCESS) { err = vkerr("LPN shader", r); return false; }
+    VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    ci.stage = VkPipelineShaderStageCreateInfo{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+    ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    ci.stage.module = shader;
+    ci.stage.pName = "main";
+    ci.layout = c->playout;
+    r = vkCreateComputePipelines(c->dev, VK_NULL_HANDLE, 1, &ci, nullptr, &c->lpn_pipe[var]);
+    vkDestroyShaderModule(c->dev, shader, nullptr);
+    if (r != VK_SUCCESS) { err = vkerr("LPN pipeline", r); return false; }
+    return true;
+}
+
+static int pick_lpn_tm_var(int64_t m) {
+    const int64_t mt = row_tiles(m);
+    int var = N_TM - 1;
+    if (mt == 1) {
+        for (int v = 0; v < N_TM; ++v) {
+            if (m <= TM_ROWS[v]) { var = v; break; }
+        }
+    }
+    return var;
+}
+
+gpu_m31_buf * gpu_m31_upload(gpu_ctx * c, const uint32_t * data, size_t count, std::string & err) {
+    if (!c || !data || count == 0) {
+        err = "bad Vulkan M31 upload args";
+        return nullptr;
+    }
+    gpu_m31_buf * mb = new gpu_m31_buf();
+    mb->ctx = c;
+    mb->count = count;
+    if (!upload_now(c, mb->dev, data, count * sizeof(uint32_t), err)) {
+        delete mb;
+        return nullptr;
+    }
+    return mb;
+}
+
+void gpu_m31_free(gpu_m31_buf * mb) {
+    if (!mb) return;
+    if (mb->ctx) buf_free(mb->ctx, mb->dev);
+    delete mb;
+}
+
+bool gpu_m31_gemm(gpu_ctx * c, int64_t m, int64_t k, int64_t n,
+                  const uint32_t * a, const uint32_t * b, std::vector<uint32_t> & out,
+                  double * gpu_ms, std::string & err) {
+    if (!c || m <= 0 || k <= 0 || n <= 0 || !a || !b) {
+        err = "bad Vulkan M31 GEMM args";
+        return false;
+    }
+    const size_t align = (size_t) c->ssbo_align;
+    auto al = [&](size_t x) { return (x + align - 1) / align * align; };
+    const size_t a_bytes = (size_t) m * (size_t) k * sizeof(uint32_t);
+    const size_t b_bytes = (size_t) k * (size_t) n * sizeof(uint32_t);
+    const size_t c_bytes = (size_t) m * (size_t) n * sizeof(uint32_t);
+    const size_t o_a = 0, o_b = al(a_bytes), in_total = o_b + al(b_bytes);
+    if (!buf_ensure(c, c->l_up, in_total, true, err) || !buf_ensure(c, c->l_dev_in, in_total, false, err) ||
+        !buf_ensure(c, c->l_dev_out, al(c_bytes), false, err) || !buf_ensure(c, c->l_down, al(c_bytes), true, err)) {
+        return false;
+    }
+    memcpy((uint8_t *) c->l_up.map + o_a, a, a_bytes);
+    memcpy((uint8_t *) c->l_up.map + o_b, b, b_bytes);
+
+    VkDescriptorBufferInfo dbi[4] = {
+        {c->l_dev_in.b, o_a, al(a_bytes)},
+        {c->l_dev_in.b, o_b, al(b_bytes)},
+        {c->dummy.b, 0, VK_WHOLE_SIZE},
+        {c->l_dev_out.b, 0, al(c_bytes)},
+    };
+    VkWriteDescriptorSet wr[4];
+    for (uint32_t i = 0; i < 4; ++i) {
+        wr[i] = VkWriteDescriptorSet{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        wr[i].dstSet = c->l_gemm_dset[0];
+        wr[i].dstBinding = i;
+        wr[i].descriptorCount = 1;
+        wr[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        wr[i].pBufferInfo = &dbi[i];
+    }
+    vkUpdateDescriptorSets(c->dev, 4, wr, 0, nullptr);
+
+    const uint32_t push[4] = {(uint32_t) m, (uint32_t) k, (uint32_t) n, 0u};
+    VkCommandBuffer cb = c->l_cb;
+    begin_cb(cb);
+    vkCmdResetQueryPool(cb, c->l_qpool, 0, 2);
+    VkBufferCopy cp_in{0, 0, (VkDeviceSize) in_total};
+    vkCmdCopyBuffer(cb, c->l_up.b, c->l_dev_in.b, 1, &cp_in);
+    barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+    vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, c->l_qpool, 0);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipe_lpn_gemm);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->pl_lpn_gemm, 0, 1, &c->l_gemm_dset[0], 0, nullptr);
+    vkCmdPushConstants(cb, c->pl_lpn_gemm, VK_SHADER_STAGE_COMPUTE_BIT, 0, PUSH_BYTES_16, push);
+    vkCmdDispatch(cb, (uint32_t) ((n + 63) / 64), (uint32_t) ((m + 63) / 64), 1);
+    vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, c->l_qpool, 1);
+    barrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    VkBufferCopy cp_out{0, 0, (VkDeviceSize) al(c_bytes)};
+    vkCmdCopyBuffer(cb, c->l_dev_out.b, c->l_down.b, 1, &cp_out);
+    barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+    vkEndCommandBuffer(cb);
+
+    if (!submit(c, cb, c->l_fence, err) || !wait_fence(c, c->l_fence, err)) return false;
+    if (gpu_ms) {
+        uint64_t tsv[2] = {0, 0};
+        if (vkGetQueryPoolResults(c->dev, c->l_qpool, 0, 2, sizeof(tsv), tsv, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
+            *gpu_ms = (double) (tsv[1] - tsv[0]) * c->ts_period_ns * 1e-6;
+        }
+    }
+    out.resize((size_t) m * (size_t) n);
+    memcpy(out.data(), c->l_down.map, c_bytes);
+    return true;
+}
+
+bool gpu_lpn_mask_and_correct(gpu_ctx * c, gpu_weight * gw,
+                              const gpu_m31_buf * lt_buf, const gpu_m31_buf * ltw_buf, const gpu_m31_buf * wprobe_buf,
+                              const gpu_lpn_mask_in & in, gpu_lpn_mask_out & out, std::string & err) {
+    const double t0 = now_ms();
+    if (!c || !gw || !lt_buf || !ltw_buf || !wprobe_buf || in.rows <= 0 || in.k <= 0 || in.n <= 0 ||
+        in.t_errors <= 0 || !in.x || !in.h_all || !in.err_pos || !in.err_val || gw->k != in.k || gw->n != in.n) {
+        err = "bad Vulkan LPN mask args";
+        return false;
+    }
+    const int64_t rows = in.rows, k = in.k, n = in.n, te = in.t_errors;
+    const int64_t total_rows = 3 * rows;
+    const size_t align = (size_t) c->ssbo_align;
+    auto al = [&](size_t x) { return (x + align - 1) / align * align; };
+
+    const size_t hsum_elems = (size_t) rows * LPN_DIM;
+    const size_t hall_elems = (size_t) total_rows * LPN_DIM;
+    const size_t x_elems    = (size_t) rows * (size_t) k;
+    const size_t err_elems  = (size_t) total_rows * (size_t) te;
+    const size_t corr_elems = (size_t) total_rows * (size_t) n;
+    const size_t dots_elems = (size_t) total_rows * 4;
+
+    const size_t b_hsum = hsum_elems * sizeof(uint32_t);
+    const size_t b_hall = hall_elems * sizeof(uint32_t);
+    const size_t b_x    = x_elems * sizeof(int32_t);
+    const size_t b_epos = err_elems * sizeof(uint32_t);
+    const size_t b_eval = err_elems * sizeof(uint32_t);
+    const size_t b_mask = x_elems * sizeof(uint32_t);
+    const size_t b_dots = dots_elems * sizeof(uint32_t);
+    const size_t b_corr = corr_elems * sizeof(uint32_t);
+
+    size_t in_off = 0;
+    const size_t o_hsum = in_off; in_off += al(b_hsum);
+    const size_t o_hall = in_off; in_off += al(b_hall);
+    const size_t o_x    = in_off; in_off += al(b_x);
+    const size_t o_epos = in_off; in_off += al(b_epos);
+    const size_t o_eval = in_off; in_off += al(b_eval);
+
+    size_t out_off = 0;
+    const size_t o_mask = out_off; out_off += al(b_mask);
+    const size_t o_dots = out_off; out_off += al(b_dots);
+    const size_t o_corr = out_off; out_off += al(b_corr);
+
+    if (!buf_ensure(c, c->l_up, in_off, true, err) || !buf_ensure(c, c->l_dev_in, in_off, false, err) ||
+        !buf_ensure(c, c->l_dev_out, out_off, false, err) || !buf_ensure(c, c->l_down, out_off, true, err)) {
+        return false;
+    }
+
+    uint8_t * up = (uint8_t *) c->l_up.map;
+    {
+        uint32_t * hs = (uint32_t *) (up + o_hsum);
+        const uint32_t * h0 = in.h_all;
+        const uint32_t * h1 = in.h_all + hsum_elems;
+        const uint32_t * h2 = in.h_all + 2 * hsum_elems;
+        for (size_t i = 0; i < hsum_elems; ++i) {
+            uint64_t s = (uint64_t) h0[i] + h1[i] + h2[i];
+            s = (s & M31) + (s >> 31);
+            uint32_t r = (uint32_t) s;
+            hs[i] = r >= M31 ? r - M31 : r;
+        }
+    }
+    memcpy(up + o_hall, in.h_all, b_hall);
+    memcpy(up + o_x, in.x, b_x);
+    memcpy(up + o_epos, in.err_pos, b_epos);
+    memcpy(up + o_eval, in.err_val, b_eval);
+
+    std::vector<VkDescriptorBufferInfo> dbis;
+    std::vector<VkWriteDescriptorSet> wrs;
+    dbis.reserve(19);
+    wrs.reserve(19);
+    auto bind_one = [&](VkDescriptorSet dset, uint32_t binding, VkBuffer b, VkDeviceSize off, VkDeviceSize rng) {
+        dbis.push_back(VkDescriptorBufferInfo{b, off, rng});
+        VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        w.dstSet = dset;
+        w.dstBinding = binding;
+        w.descriptorCount = 1;
+        w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        wrs.push_back(w);
+    };
+    // gemm[0]: masked = H_sum * L^T + signed31(X)
+    bind_one(c->l_gemm_dset[0], 0, c->l_dev_in.b, o_hsum, al(b_hsum));
+    bind_one(c->l_gemm_dset[0], 1, lt_buf->dev.b, 0, VK_WHOLE_SIZE);
+    bind_one(c->l_gemm_dset[0], 2, c->l_dev_in.b, o_x, al(b_x));
+    bind_one(c->l_gemm_dset[0], 3, c->l_dev_out.b, o_mask, al(b_mask));
+    // sparse_add: masked += S_c
+    bind_one(c->l_sadd_dset, 0, c->l_dev_in.b, o_epos, al(b_epos));
+    bind_one(c->l_sadd_dset, 1, c->l_dev_in.b, o_eval, al(b_eval));
+    bind_one(c->l_sadd_dset, 2, c->l_dev_out.b, o_mask, al(b_mask));
+    // probe_dots: dots = masked * Wprobe^T
+    bind_one(c->l_dots_dset, 0, c->l_dev_out.b, o_mask, al(b_mask));
+    bind_one(c->l_dots_dset, 1, wprobe_buf->dev.b, 0, VK_WHOLE_SIZE);
+    bind_one(c->l_dots_dset, 2, c->l_dev_out.b, o_dots, al(b_dots));
+    // gemm[1]: corr = H_all * LTW
+    bind_one(c->l_gemm_dset[1], 0, c->l_dev_in.b, o_hall, al(b_hall));
+    bind_one(c->l_gemm_dset[1], 1, ltw_buf->dev.b, 0, VK_WHOLE_SIZE);
+    bind_one(c->l_gemm_dset[1], 2, c->dummy.b, 0, VK_WHOLE_SIZE);
+    bind_one(c->l_gemm_dset[1], 3, c->l_dev_out.b, o_corr, al(b_corr));
+    // sparse_corr: corr += S_all * W
+    bind_one(c->l_scorr_dset, 0, gw->blocks.b, 0, VK_WHOLE_SIZE);
+    bind_one(c->l_scorr_dset, 1, gw->has_q ? gw->q.b : c->dummy.b, 0, VK_WHOLE_SIZE);
+    bind_one(c->l_scorr_dset, 2, c->l_dev_in.b, o_epos, al(b_epos));
+    bind_one(c->l_scorr_dset, 3, c->l_dev_in.b, o_eval, al(b_eval));
+    bind_one(c->l_scorr_dset, 4, c->l_dev_out.b, o_corr, al(b_corr));
+    for (size_t i = 0; i < wrs.size(); ++i) wrs[i].pBufferInfo = &dbis[i];
+    vkUpdateDescriptorSets(c->dev, (uint32_t) wrs.size(), wrs.data(), 0, nullptr);
+
+    VkCommandBuffer cb = c->l_cb;
+    begin_cb(cb);
+    vkCmdResetQueryPool(cb, c->l_qpool, 0, 2);
+    VkBufferCopy cp_in{0, 0, (VkDeviceSize) in_off};
+    vkCmdCopyBuffer(cb, c->l_up.b, c->l_dev_in.b, 1, &cp_in);
+    barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+    vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, c->l_qpool, 0);
+
+    // 1. masked = H_sum * L^T + signed31(X)
+    {
+        const uint32_t p[4] = {(uint32_t) rows, (uint32_t) LPN_DIM, (uint32_t) k, 1u};
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipe_lpn_gemm);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->pl_lpn_gemm, 0, 1, &c->l_gemm_dset[0], 0, nullptr);
+        vkCmdPushConstants(cb, c->pl_lpn_gemm, VK_SHADER_STAGE_COMPUTE_BIT, 0, PUSH_BYTES_16, p);
+        vkCmdDispatch(cb, (uint32_t) ((k + 63) / 64), (uint32_t) ((rows + 63) / 64), 1);
+    }
+    // 2. masked += S_c for c = 0, 1, 2
+    {
+        const uint32_t n_tg = (uint32_t) ((rows * te + 255) / 256);
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipe_lpn_sadd);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->pl_lpn_sadd, 0, 1, &c->l_sadd_dset, 0, nullptr);
+        for (uint32_t cust = 0; cust < 3; ++cust) {
+            barrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+            const uint32_t p[4] = {(uint32_t) rows, (uint32_t) k, (uint32_t) te, cust};
+            vkCmdPushConstants(cb, c->pl_lpn_sadd, VK_SHADER_STAGE_COMPUTE_BIT, 0, PUSH_BYTES_16, p);
+            vkCmdDispatch(cb, n_tg, 1, 1);
+        }
+    }
+    // 3. dots = masked * Wprobe^T
+    {
+        barrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+        const uint32_t p[4] = {(uint32_t) rows, (uint32_t) k, 12u, 0u};
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipe_lpn_dots);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->pl_lpn_dots, 0, 1, &c->l_dots_dset, 0, nullptr);
+        vkCmdPushConstants(cb, c->pl_lpn_dots, VK_SHADER_STAGE_COMPUTE_BIT, 0, PUSH_BYTES_16, p);
+        vkCmdDispatch(cb, 12u, (uint32_t) rows, 1);
+    }
+    // 4. corr = H_all * LTW
+    {
+        const uint32_t p[4] = {(uint32_t) total_rows, (uint32_t) LPN_DIM, (uint32_t) n, 0u};
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipe_lpn_gemm);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->pl_lpn_gemm, 0, 1, &c->l_gemm_dset[1], 0, nullptr);
+        vkCmdPushConstants(cb, c->pl_lpn_gemm, VK_SHADER_STAGE_COMPUTE_BIT, 0, PUSH_BYTES_16, p);
+        vkCmdDispatch(cb, (uint32_t) ((n + 63) / 64), (uint32_t) ((total_rows + 63) / 64), 1);
+    }
+    // 5. corr += S_all * W
+    {
+        barrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+        const uint32_t r_blk = total_rows <= 128 ? 64u : 256u;
+        const uint32_t p[8] = {
+            (uint32_t) total_rows, (uint32_t) k, (uint32_t) n, (uint32_t) (k / R),
+            (uint32_t) te, gw->has_q ? 1u : 0u, r_blk, 0u
+        };
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipe_lpn_scorr);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->pl_lpn_scorr, 0, 1, &c->l_scorr_dset, 0, nullptr);
+        vkCmdPushConstants(cb, c->pl_lpn_scorr, VK_SHADER_STAGE_COMPUTE_BIT, 0, PUSH_BYTES_32, p);
+        vkCmdDispatch(cb, (uint32_t) (n / 4), (uint32_t) ((total_rows + r_blk - 1) / r_blk), 1);
+    }
+
+    vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, c->l_qpool, 1);
+    barrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    VkBufferCopy cp_out{0, 0, (VkDeviceSize) out_off};
+    vkCmdCopyBuffer(cb, c->l_dev_out.b, c->l_down.b, 1, &cp_out);
+    barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+    vkEndCommandBuffer(cb);
+
+    if (!submit(c, cb, c->l_fence, err) || !wait_fence(c, c->l_fence, err)) return false;
+    uint64_t tsv[2] = {0, 0};
+    if (vkGetQueryPoolResults(c->dev, c->l_qpool, 0, 2, sizeof(tsv), tsv, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
+        out.gpu_ms = (double) (tsv[1] - tsv[0]) * c->ts_period_ns * 1e-6;
+    }
+
+    const uint8_t * down = (const uint8_t *) c->l_down.map;
+    const uint32_t * mask_ptr = (const uint32_t *) (down + o_mask);
+    const uint32_t * dots_ptr = (const uint32_t *) (down + o_dots);
+    const uint32_t * corr_ptr = (const uint32_t *) (down + o_corr);
+    out.masked.assign(mask_ptr, mask_ptr + x_elems);
+    const size_t one_corr = (size_t) rows * (size_t) n;
+    const size_t one_dots = (size_t) rows * 4;
+    for (int cust = 0; cust < 3; ++cust) {
+        out.correction[cust].assign(corr_ptr + (size_t) cust * one_corr, corr_ptr + (size_t) (cust + 1) * one_corr);
+        out.dots[cust].assign(dots_ptr + (size_t) cust * one_dots, dots_ptr + (size_t) (cust + 1) * one_dots);
+    }
+    out.wall_ms = now_ms() - t0;
+    return true;
+}
+
+bool gpu_lpn_prepare_slabs(gpu_ctx * c, int64_t m, int64_t k,
+                           const uint32_t * a, const uint32_t * el, const uint32_t * er_blocks, const uint32_t * fl_blocks,
+                           std::vector<uint32_t> & a1, std::vector<uint32_t> & pl,
+                           double * gpu_ms, std::string & err) {
+    if (!c || m <= 0 || k <= 0 || k % R || !a || !el || !er_blocks || !fl_blocks) {
+        err = "bad Vulkan LPN prepare args";
+        return false;
+    }
+    const int64_t kt = k / R;
+    const size_t align = (size_t) c->ssbo_align;
+    auto al = [&](size_t x) { return (x + align - 1) / align * align; };
+    const size_t b_mk = (size_t) m * (size_t) k * sizeof(uint32_t);
+    const size_t b_el = (size_t) m * R * sizeof(uint32_t);
+    const size_t b_rb = (size_t) kt * R * R * sizeof(uint32_t);
+
+    size_t in_off = 0;
+    const size_t o_a  = in_off; in_off += al(b_mk);
+    const size_t o_el = in_off; in_off += al(b_el);
+    const size_t o_er = in_off; in_off += al(b_rb);
+    const size_t o_fl = in_off; in_off += al(b_rb);
+    const size_t o_a1 = 0, o_pl = al(b_mk), out_off = o_pl + al(b_mk);
+
+    if (!buf_ensure(c, c->l_up, in_off, true, err) || !buf_ensure(c, c->l_dev_in, in_off, false, err) ||
+        !buf_ensure(c, c->l_dev_out, out_off, false, err) || !buf_ensure(c, c->l_down, out_off, true, err)) {
+        return false;
+    }
+    uint8_t * up = (uint8_t *) c->l_up.map;
+    memcpy(up + o_a, a, b_mk);
+    memcpy(up + o_el, el, b_el);
+    memcpy(up + o_er, er_blocks, b_rb);
+    memcpy(up + o_fl, fl_blocks, b_rb);
+
+    VkDescriptorBufferInfo dbi[8] = {
+        {c->l_dev_in.b, o_el, al(b_el)}, {c->l_dev_in.b, o_er, al(b_rb)}, {c->l_dev_in.b, o_a, al(b_mk)}, {c->l_dev_out.b, o_a1, al(b_mk)},
+        {c->l_dev_out.b, o_a1, al(b_mk)}, {c->l_dev_in.b, o_fl, al(b_rb)}, {c->l_dev_in.b, o_a, al(b_mk)}, {c->l_dev_out.b, o_pl, al(b_mk)},
+    };
+    VkWriteDescriptorSet wr[8];
+    for (uint32_t i = 0; i < 8; ++i) {
+        wr[i] = VkWriteDescriptorSet{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        wr[i].dstSet = c->l_slab_dset[i / 4];
+        wr[i].dstBinding = i % 4;
+        wr[i].descriptorCount = 1;
+        wr[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        wr[i].pBufferInfo = &dbi[i];
+    }
+    vkUpdateDescriptorSets(c->dev, 8, wr, 0, nullptr);
+
+    const uint32_t p1[4] = {(uint32_t) m, (uint32_t) k, (uint32_t) kt, 1u};
+    const uint32_t p2[4] = {(uint32_t) m, (uint32_t) k, (uint32_t) kt, 0u};
+    VkCommandBuffer cb = c->l_cb;
+    begin_cb(cb);
+    vkCmdResetQueryPool(cb, c->l_qpool, 0, 2);
+    VkBufferCopy cp_in{0, 0, (VkDeviceSize) in_off};
+    vkCmdCopyBuffer(cb, c->l_up.b, c->l_dev_in.b, 1, &cp_in);
+    barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+    vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, c->l_qpool, 0);
+
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipe_lpn_slab);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->pl_lpn_slab, 0, 1, &c->l_slab_dset[0], 0, nullptr);
+    vkCmdPushConstants(cb, c->pl_lpn_slab, VK_SHADER_STAGE_COMPUTE_BIT, 0, PUSH_BYTES_16, p1);
+    vkCmdDispatch(cb, (uint32_t) (kt * 2), (uint32_t) ((m + 63) / 64), 1);
+
+    barrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->pl_lpn_slab, 0, 1, &c->l_slab_dset[1], 0, nullptr);
+    vkCmdPushConstants(cb, c->pl_lpn_slab, VK_SHADER_STAGE_COMPUTE_BIT, 0, PUSH_BYTES_16, p2);
+    vkCmdDispatch(cb, (uint32_t) (kt * 2), (uint32_t) ((m + 63) / 64), 1);
+
+    vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, c->l_qpool, 1);
+    barrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    VkBufferCopy cp_out{0, 0, (VkDeviceSize) out_off};
+    vkCmdCopyBuffer(cb, c->l_dev_out.b, c->l_down.b, 1, &cp_out);
+    barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+    vkEndCommandBuffer(cb);
+
+    if (!submit(c, cb, c->l_fence, err) || !wait_fence(c, c->l_fence, err)) return false;
+    if (gpu_ms) {
+        uint64_t tsv[2] = {0, 0};
+        if (vkGetQueryPoolResults(c->dev, c->l_qpool, 0, 2, sizeof(tsv), tsv, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
+            *gpu_ms = (double) (tsv[1] - tsv[0]) * c->ts_period_ns * 1e-6;
+        }
+    }
+    const uint8_t * down = (const uint8_t *) c->l_down.map;
+    a1.resize((size_t) m * (size_t) k);
+    pl.resize((size_t) m * (size_t) k);
+    memcpy(a1.data(), down + o_a1, b_mk);
+    memcpy(pl.data(), down + o_pl, b_mk);
+    return true;
+}
+
+bool gpu_lpn_solve_and_denoise(gpu_ctx * c, gpu_weight * gw, int64_t m, int64_t k, int64_t n, int64_t rows,
+                               const header & h, const uint32_t * a, const uint32_t * a1, const uint32_t * pl,
+                               const uint32_t * fr, const uint32_t * el, const uint32_t * er,
+                               uint64_t target, std::vector<uint32_t> & y, mine_stats & st,
+                               double & mine_gpu_ms, double & denoise_gpu_ms, std::string & err) {
+    if (!c || !gw || !lpn_shape(m, k, n) || rows <= 0 || rows > m || !a || !a1 || !pl || !fr) {
+        err = "bad Vulkan LPN solve_and_denoise args";
+        return false;
+    }
+    const int64_t mt = row_tiles(m), nt = n / R, kt = k / R;
+    const int var_mine = pick_lpn_tm_var(m);
+    if (!ensure_lpn_pipe(c, var_mine, err)) return false;
+
+    const bool use_rank = (rows > R) && (el != nullptr) && (er != nullptr);
+    const int64_t md = use_rank ? R : ((rows + SUB - 1) / SUB * SUB);
+    const int var_den = pick_lpn_tm_var(md);
+    if (!ensure_lpn_pipe(c, var_den, err)) return false;
+
+    const size_t align = (size_t) c->ssbo_align;
+    auto al = [&](size_t x) { return (x + align - 1) / align * align; };
+
+    const size_t b_mk   = (size_t) m * (size_t) k * sizeof(uint32_t);
+    const size_t b_fr   = (size_t) R * (size_t) n * sizeof(uint32_t);
+    const size_t b_mid  = 200;
+    const size_t b_d_in = use_rank ? ((size_t) R * (size_t) k * sizeof(uint32_t)) : ((size_t) md * (size_t) k * sizeof(uint32_t));
+    const size_t b_el   = use_rank ? ((size_t) rows * R * sizeof(uint32_t)) : 16;
+
+    const size_t b_c    = (size_t) rows * (size_t) n * sizeof(uint32_t);
+    const size_t b_best = (size_t) (mt * nt) * 24;
+
+    const size_t b_sp   = (size_t) rows * R * sizeof(uint32_t);
+    const size_t b_u    = use_rank ? ((size_t) R * (size_t) n * sizeof(uint32_t)) : b_c;
+    const size_t b_dbst = (size_t) (row_tiles(md) * nt) * 24;
+
+    size_t in_off = 0;
+    const size_t o_a1  = in_off; in_off += al(b_mk);
+    const size_t o_pl  = in_off; in_off += al(b_mk);
+    const size_t o_fr  = in_off; in_off += al(b_fr);
+    const size_t o_mid = in_off; in_off += al(b_mid);
+    const size_t o_din = in_off; in_off += al(b_d_in);
+    const size_t o_el  = in_off; in_off += al(b_el);
+
+    const size_t o_c = 0, o_best = al(b_c), out_off = o_best + al(b_best);
+    size_t aux_off = 0;
+    const size_t o_sp   = aux_off; aux_off += al(b_sp);
+    const size_t o_u    = aux_off; aux_off += al(b_u);
+    const size_t o_dbst = aux_off; aux_off += al(b_dbst);
+
+    if (!buf_ensure(c, c->l_up, in_off, true, err) || !buf_ensure(c, c->l_dev_in, in_off, false, err) ||
+        !buf_ensure(c, c->l_dev_out, out_off, false, err) || !buf_ensure(c, c->l_dev_aux, aux_off, false, err) ||
+        !buf_ensure(c, c->l_down, out_off, true, err)) {
+        return false;
+    }
+
+    uint8_t * up = (uint8_t *) c->l_up.map;
+    memcpy(up + o_a1, a1, b_mk);
+    memcpy(up + o_pl, pl, b_mk);
+    memcpy(up + o_fr, fr, b_fr);
+    uint64_t ms[25];
+    lpn_midstate(h, ms);
+    memcpy(up + o_mid, ms, sizeof(ms));
+    if (use_rank) {
+        memcpy(up + o_din, er, b_d_in);
+        memcpy(up + o_el, el, b_el);
+    } else {
+        uint32_t * dp = (uint32_t *) (up + o_din);
+        const size_t rk = (size_t) rows * (size_t) k;
+        for (size_t i = 0; i < rk; ++i) {
+            dp[i] = a1[i] >= a[i] ? a1[i] - a[i] : M31 - a[i] + a1[i];
+        }
+        if ((size_t) md * (size_t) k > rk) {
+            memset(dp + rk, 0, ((size_t) md * (size_t) k - rk) * sizeof(uint32_t));
+        }
+    }
+
+    std::vector<VkDescriptorBufferInfo> dbis;
+    std::vector<VkWriteDescriptorSet> wrs;
+    dbis.reserve(32);
+    wrs.reserve(32);
+    auto bind_one = [&](VkDescriptorSet dset, uint32_t binding, VkBuffer b, VkDeviceSize off, VkDeviceSize rng) {
+        dbis.push_back(VkDescriptorBufferInfo{b, off, rng});
+        VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        w.dstSet = dset;
+        w.dstBinding = binding;
+        w.descriptorCount = 1;
+        w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        wrs.push_back(w);
+    };
+    const VkBuffer wq_b = gw->has_q ? gw->q.b : c->dummy.b;
+    // mine_dset[0]: full mine -> d_c, d_best
+    bind_one(c->l_mine_dset[0], 0, c->l_dev_in.b, o_a1, al(b_mk));
+    bind_one(c->l_mine_dset[0], 1, c->l_dev_in.b, o_pl, al(b_mk));
+    bind_one(c->l_mine_dset[0], 2, gw->blocks.b, 0, VK_WHOLE_SIZE);
+    bind_one(c->l_mine_dset[0], 3, wq_b, 0, VK_WHOLE_SIZE);
+    bind_one(c->l_mine_dset[0], 4, c->l_dev_in.b, o_fr, al(b_fr));
+    bind_one(c->l_mine_dset[0], 5, c->l_dev_in.b, o_mid, al(b_mid));
+    bind_one(c->l_mine_dset[0], 6, c->l_dev_out.b, o_c, al(b_c));
+    bind_one(c->l_mine_dset[0], 7, c->l_dev_out.b, o_best, al(b_best));
+    // mine_dset[1]: GPU_WONLY (E_R * W or D * W) -> aux o_u
+    bind_one(c->l_mine_dset[1], 0, c->l_dev_in.b, o_din, al(b_d_in));
+    bind_one(c->l_mine_dset[1], 1, c->l_dev_in.b, o_din, al(b_d_in));
+    bind_one(c->l_mine_dset[1], 2, gw->blocks.b, 0, VK_WHOLE_SIZE);
+    bind_one(c->l_mine_dset[1], 3, wq_b, 0, VK_WHOLE_SIZE);
+    bind_one(c->l_mine_dset[1], 4, c->l_dev_in.b, o_fr, al(b_fr));
+    bind_one(c->l_mine_dset[1], 5, c->l_dev_in.b, o_mid, al(b_mid));
+    bind_one(c->l_mine_dset[1], 6, c->l_dev_aux.b, o_u, al(b_u));
+    bind_one(c->l_mine_dset[1], 7, c->l_dev_aux.b, o_dbst, al(b_dbst));
+    // dops_dset[0]: sum_slabs(pl -> sp)
+    bind_one(c->l_dops_dset[0], 0, c->l_dev_in.b, o_pl, al(b_mk));
+    bind_one(c->l_dops_dset[0], 1, c->dummy.b, 0, VK_WHOLE_SIZE);
+    bind_one(c->l_dops_dset[0], 2, c->l_dev_aux.b, o_sp, al(b_sp));
+    // gemm_dset[0]: c -= sp * fr
+    bind_one(c->l_gemm_dset[0], 0, c->l_dev_aux.b, o_sp, al(b_sp));
+    bind_one(c->l_gemm_dset[0], 1, c->l_dev_in.b, o_fr, al(b_fr));
+    bind_one(c->l_gemm_dset[0], 2, c->dummy.b, 0, VK_WHOLE_SIZE);
+    bind_one(c->l_gemm_dset[0], 3, c->l_dev_out.b, o_c, al(b_c));
+    if (use_rank) {
+        // gemm_dset[1]: c -= el * u
+        bind_one(c->l_gemm_dset[1], 0, c->l_dev_in.b, o_el, al(b_el));
+        bind_one(c->l_gemm_dset[1], 1, c->l_dev_aux.b, o_u, al(b_u));
+        bind_one(c->l_gemm_dset[1], 2, c->dummy.b, 0, VK_WHOLE_SIZE);
+        bind_one(c->l_gemm_dset[1], 3, c->l_dev_out.b, o_c, al(b_c));
+    } else {
+        // dops_dset[1]: c = sub31(c, dw)
+        bind_one(c->l_dops_dset[1], 0, c->l_dev_out.b, o_c, al(b_c));
+        bind_one(c->l_dops_dset[1], 1, c->l_dev_aux.b, o_u, al(b_u));
+        bind_one(c->l_dops_dset[1], 2, c->l_dev_out.b, o_c, al(b_c));
+    }
+    for (size_t i = 0; i < wrs.size(); ++i) wrs[i].pBufferInfo = &dbis[i];
+    vkUpdateDescriptorSets(c->dev, (uint32_t) wrs.size(), wrs.data(), 0, nullptr);
+
+    // Phase 1: upload + mine
+    {
+        const uint32_t push[12] = {
+            (uint32_t) m, (uint32_t) k, (uint32_t) n, (uint32_t) rows, M31, 0u,
+            (uint32_t) (GPU_HASH | (gw->has_q ? F_Q : 0)), (uint32_t) kt,
+            (uint32_t) target, (uint32_t) (target >> 32), 0u, 0u
+        };
+        VkCommandBuffer cb = c->l_cb;
+        begin_cb(cb);
+        vkCmdResetQueryPool(cb, c->l_qpool, 0, 2);
+        VkBufferCopy cp_in{0, 0, (VkDeviceSize) in_off};
+        vkCmdCopyBuffer(cb, c->l_up.b, c->l_dev_in.b, 1, &cp_in);
+        barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+        vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, c->l_qpool, 0);
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->lpn_pipe[var_mine]);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->playout, 0, 1, &c->l_mine_dset[0], 0, nullptr);
+        vkCmdPushConstants(cb, c->playout, VK_SHADER_STAGE_COMPUTE_BIT, 0, PUSH_BYTES, push);
+        vkCmdDispatch(cb, (uint32_t) nt, (uint32_t) mt, 1);
+        vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, c->l_qpool, 1);
+        vkEndCommandBuffer(cb);
+        if (!submit(c, cb, c->l_fence, err) || !wait_fence(c, c->l_fence, err)) return false;
+        uint64_t tsv[2] = {0, 0};
+        mine_gpu_ms = 0;
+        if (vkGetQueryPoolResults(c->dev, c->l_qpool, 0, 2, sizeof(tsv), tsv, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
+            mine_gpu_ms = (double) (tsv[1] - tsv[0]) * c->ts_period_ns * 1e-6;
+        }
+    }
+
+    // Phase 2: GPU-resident exact denoise on device-local d_c + readback of Y and best
+    {
+        VkCommandBuffer cb = c->l_cb;
+        begin_cb(cb);
+        vkCmdResetQueryPool(cb, c->l_qpool, 0, 2);
+        vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, c->l_qpool, 0);
+        // 2a. sum_slabs
+        {
+            const uint32_t p[4] = {(uint32_t) (rows * R), (uint32_t) k, (uint32_t) kt, 0u};
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipe_lpn_dops);
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->pl_lpn_dops, 0, 1, &c->l_dops_dset[0], 0, nullptr);
+            vkCmdPushConstants(cb, c->pl_lpn_dops, VK_SHADER_STAGE_COMPUTE_BIT, 0, PUSH_BYTES_16, p);
+            vkCmdDispatch(cb, (uint32_t) ((rows * R + 255) / 256), 1, 1);
+        }
+        // 2b. GPU_WONLY (E_R * W or D * W) -> o_u
+        {
+            const uint32_t p[12] = {
+                (uint32_t) md, (uint32_t) k, (uint32_t) n, (uint32_t) (use_rank ? R : rows), M31, 0u,
+                (uint32_t) (F_WONLY | (gw->has_q ? F_Q : 0)), (uint32_t) kt, 0u, 0u, 0u, 0u
+            };
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->lpn_pipe[var_den]);
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->playout, 0, 1, &c->l_mine_dset[1], 0, nullptr);
+            vkCmdPushConstants(cb, c->playout, VK_SHADER_STAGE_COMPUTE_BIT, 0, PUSH_BYTES, p);
+            vkCmdDispatch(cb, (uint32_t) nt, (uint32_t) row_tiles(md), 1);
+        }
+        barrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+        // 2c. c -= S_p * F_R (mode 2)
+        {
+            const uint32_t p[4] = {(uint32_t) rows, (uint32_t) R, (uint32_t) n, 2u};
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipe_lpn_gemm);
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->pl_lpn_gemm, 0, 1, &c->l_gemm_dset[0], 0, nullptr);
+            vkCmdPushConstants(cb, c->pl_lpn_gemm, VK_SHADER_STAGE_COMPUTE_BIT, 0, PUSH_BYTES_16, p);
+            vkCmdDispatch(cb, (uint32_t) ((n + 63) / 64), (uint32_t) ((rows + 63) / 64), 1);
+        }
+        barrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+        // 2d. c -= E_L * U (rank) or c -= DW (rows)
+        if (use_rank) {
+            const uint32_t p[4] = {(uint32_t) rows, (uint32_t) R, (uint32_t) n, 2u};
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipe_lpn_gemm);
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->pl_lpn_gemm, 0, 1, &c->l_gemm_dset[1], 0, nullptr);
+            vkCmdPushConstants(cb, c->pl_lpn_gemm, VK_SHADER_STAGE_COMPUTE_BIT, 0, PUSH_BYTES_16, p);
+            vkCmdDispatch(cb, (uint32_t) ((n + 63) / 64), (uint32_t) ((rows + 63) / 64), 1);
+        } else {
+            const uint32_t count = (uint32_t) (rows * n);
+            const uint32_t p[4] = {count, 0u, 0u, 1u};
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipe_lpn_dops);
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->pl_lpn_dops, 0, 1, &c->l_dops_dset[1], 0, nullptr);
+            vkCmdPushConstants(cb, c->pl_lpn_dops, VK_SHADER_STAGE_COMPUTE_BIT, 0, PUSH_BYTES_16, p);
+            vkCmdDispatch(cb, (count + 255u) / 256u, 1, 1);
+        }
+        vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, c->l_qpool, 1);
+        barrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        VkBufferCopy cp_out{0, 0, (VkDeviceSize) out_off};
+        vkCmdCopyBuffer(cb, c->l_dev_out.b, c->l_down.b, 1, &cp_out);
+        barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+        vkEndCommandBuffer(cb);
+        if (!submit(c, cb, c->l_fence, err) || !wait_fence(c, c->l_fence, err)) return false;
+        uint64_t tsv[2] = {0, 0};
+        denoise_gpu_ms = 0;
+        if (vkGetQueryPoolResults(c->dev, c->l_qpool, 0, 2, sizeof(tsv), tsv, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
+            denoise_gpu_ms = (double) (tsv[1] - tsv[0]) * c->ts_period_ns * 1e-6;
+        }
+    }
+
+    const uint8_t * down = (const uint8_t *) c->l_down.map;
+    y.resize((size_t) rows * (size_t) n);
+    memcpy(y.data(), down + o_c, b_c);
+    const uint32_t * gb = (const uint32_t *) (down + o_best);
+    st = mine_stats();
+    for (int64_t q = 0; q < mt * nt; ++q) {
+        const uint32_t * o = gb + 6 * q;
+        mine_stats s;
+        s.best = (uint64_t) o[0] | ((uint64_t) o[1] << 32);
+        s.winners = o[2];
+        s.subtiles = o[5];
+        s.bi = (uint16_t) (q / nt);
+        s.bj = (uint16_t) (q % nt);
+        s.bl = (uint16_t) o[3];
+        s.su = (uint8_t) (o[4] / 8);
+        s.sv = (uint8_t) (o[4] % 8);
+        st.merge(s);
+    }
     return true;
 }
 

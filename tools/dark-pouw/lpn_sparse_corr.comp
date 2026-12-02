@@ -1,0 +1,150 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+// Weight-stationary decoded-shared-memory sparse-parity correction:
+//   corr[row, col] = add31(corr[row, col], sum_s val_s * trit(W[col, pos_s]) * q[col, pos_s/128]).
+// Decodes 4 columns x up to 5120 elements (20 KiB packed int8) once per r_blk rows.
+
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+
+#define M31     0x7FFFFFFFu
+#define CHUNK_K 5120u
+#define H8      0x80808080u
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Args {
+    uint total_rows;
+    uint K;
+    uint N;
+    uint kt;
+    uint t_errors;
+    uint has_q;
+    uint r_blk;
+    uint pad;
+} args;
+
+layout(std430, binding = 0) readonly buffer BufWB  { uint wb[];      };
+layout(std430, binding = 1) readonly buffer BufWQ  { uint wq[];      };
+layout(std430, binding = 2) readonly buffer BufPos { uint err_pos[]; };
+layout(std430, binding = 3) readonly buffer BufVal { uint err_val[]; };
+layout(std430, binding = 4) buffer BufCorr         { uint corr[];    };
+
+shared uint s_w[4 * (CHUNK_K / 4)];
+
+uint byte_at_wq(uint idx) { return (wq[idx >> 2] >> (8u * (idx & 3u))) & 255u; }
+
+uint sub8(uint x, uint y) { return ((x | H8) - (y & ~H8)) ^ ((x ^ ~y) & H8); }
+
+uint digits4(uint word, uint pw) {
+    uint ev = (((word & 0x00FF00FFu) * pw) & 0x00FF00FFu) * 3u;
+    uint od = ((((word >> 8) & 0x00FF00FFu) * pw) & 0x00FF00FFu) * 3u;
+    return ((ev >> 8) & 0x00030003u) | (((od >> 8) & 0x00030003u) << 8);
+}
+
+uint ptq1_trits4(uint blk, uint e0) {
+    const uint pw[5] = uint[5](1u, 3u, 9u, 27u, 81u);
+    uint d;
+    if (e0 < 80u) {
+        d = digits4(wb[(blk + (e0 & 15u)) >> 2], pw[e0 >> 4]);
+    } else if (e0 < 120u) {
+        d = digits4(wb[(blk + 16u + ((e0 - 80u) & 7u)) >> 2], pw[(e0 - 80u) >> 3]);
+    } else {
+        const uint qh = wb[(blk + 24u) >> 2] & 0xFFFFu;
+        const uint n = (e0 - 120u) >> 1;
+        d = (digits4(qh, pw[n]) & 0xFFFFu) | (digits4(qh, pw[n + 1u]) << 16);
+    }
+    return sub8(d, 0x01010101u);
+}
+
+uint red31_u64(uint64_t u) {
+    uint64_t r = (u & 0x7FFFFFFFUL) + (u >> 31);
+    r = (r & 0x7FFFFFFFUL) + (r >> 31);
+    uint ru = uint(r);
+    return ru >= M31 ? (ru - M31) : ru;
+}
+
+uint red31_i64(int64_t x) {
+    uint64_t u = x < 0L ? uint64_t(-x) : uint64_t(x);
+    uint ru = red31_u64(u);
+    return (x < 0L && ru != 0u) ? (M31 - ru) : ru;
+}
+
+uint add31(uint a, uint b) {
+    uint s = a + b;
+    return s >= M31 ? (s - M31) : s;
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint col_base = gl_WorkGroupID.x * 4u;
+    const uint row_base = gl_WorkGroupID.y * args.r_blk;
+    const uint col_l = tid & 3u;
+    const uint r_l = tid >> 2;
+    const uint col = col_base + col_l;
+    const uint kt = args.kt;
+    const uint t_err = args.t_errors;
+    const bool has_q = args.has_q != 0u;
+
+    for (uint k0 = 0u; k0 < args.K; k0 += CHUNK_K) {
+        const uint chunk_k = min(CHUNK_K, args.K - k0);
+        const uint chunk_k4 = chunk_k >> 2;
+        const uint blk0 = k0 >> 7;
+        const uint total_w4 = 4u * chunk_k4;
+        for (uint idx = tid; idx < total_w4; idx += 256u) {
+            const uint c = idx / chunk_k4;
+            const uint rem4 = idx - c * chunk_k4;
+            const uint b = rem4 >> 5;
+            const uint e0 = (rem4 & 31u) << 2;
+            const uint w_idx = (col_base + c) * kt + blk0 + b;
+            const uint tr4 = ptq1_trits4(w_idx * 28u, e0);
+            const int qv = has_q ? (int(byte_at_wq(w_idx) << 24) >> 24) : 1;
+            const int w0 = bitfieldExtract(int(tr4), 0, 8) * qv;
+            const int w1 = bitfieldExtract(int(tr4), 8, 8) * qv;
+            const int w2 = bitfieldExtract(int(tr4), 16, 8) * qv;
+            const int w3 = bitfieldExtract(int(tr4), 24, 8) * qv;
+            s_w[idx] = (uint(w0) & 0xFFu) | ((uint(w1) & 0xFFu) << 8) | ((uint(w2) & 0xFFu) << 16) | ((uint(w3) & 0xFFu) << 24);
+        }
+        barrier();
+
+        const uint k1 = k0 + chunk_k;
+        const uint sw_base = col_l * chunk_k4;
+        for (uint r_off = 0u; r_off < args.r_blk; r_off += 64u) {
+            const uint row = row_base + r_off + r_l;
+            if (row >= args.total_rows) continue;
+            const uint ebase = row * t_err;
+            int64_t total = 0L;
+            int sum_lo = 0, sum_hi = 0;
+            uint count = 0u;
+            uint lo = 0u, hi = t_err;
+            if (k0 > 0u) {
+                while (lo < hi) {
+                    const uint mid = (lo + hi) >> 1;
+                    if (err_pos[ebase + mid] < k0) lo = mid + 1u;
+                    else hi = mid;
+                }
+            }
+            for (uint s = lo; s < t_err; ++s) {
+                const uint pos = err_pos[ebase + s];
+                if (pos >= k1) break;
+                const uint off = pos - k0;
+                const uint wword = s_w[sw_base + (off >> 2)];
+                const int wv = bitfieldExtract(int(wword), int((off & 3u) << 3), 8);
+                const uint val = err_val[ebase + s];
+                sum_lo += int(val & 0x7FFFu) * wv;
+                sum_hi += int(val >> 15) * wv;
+                if (++count == 256u) {
+                    total += int64_t(sum_lo) + int64_t(sum_hi) * 32768L;
+                    sum_lo = 0;
+                    sum_hi = 0;
+                    count = 0u;
+                }
+            }
+            if (count > 0u) {
+                total += int64_t(sum_lo) + int64_t(sum_hi) * 32768L;
+            }
+            const uint oi = row * args.N + col;
+            corr[oi] = add31(corr[oi], red31_i64(total));
+        }
+        barrier();
+    }
+}

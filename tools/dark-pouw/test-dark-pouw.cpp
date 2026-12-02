@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <memory>
 #include <sstream>
 #include <string>
 
@@ -141,6 +142,12 @@ static int test_lpn(bool require_gpu) {
         h.eta = 9;
         job.commit(h, reg);
         auto op = lpn_prepare(job, h);
+#ifdef DPW_HAVE_GPU
+        if (g) {
+            auto op_gpu = lpn_prepare(job, h, g);
+            check(op_gpu.a1 == op.a1 && op_gpu.pl == op.pl && op_gpu.fr == op.fr, "lpn_gpu_prepare_matches_cpu_bit_exact");
+        }
+#endif
         std::vector<uint32_t> cpu;
         mine_stats st;
         lpn_mine_cpu(job, h, w, op, UINT64_MAX / 4, cpu, st);
@@ -246,19 +253,89 @@ static int test_lpn(bool require_gpu) {
     for (auto & q : w.q) q = int(stream.next() % 255) - 127;
     digest seed{};
     lpn_basis basis(w.k, seed);
+    lpn_weight key_cpu(w, security_level::everyday_80, basis, seed);
     hint_gemm_fn hint;
+    std::unique_ptr<lpn_basis> basis_gpu;
+    std::unique_ptr<lpn_weight> key_gpu;
 #ifdef DPW_HAVE_GPU
     if (g) {
         gw = gpu_weight_upload(g, w);
         hint = [&](const int8_t * a, int64_t rows, std::vector<int32_t> & out) { return gpu_int8_gemm(g, gw, a, rows, out, nullptr, err); };
+        basis_gpu = std::make_unique<lpn_basis>(w.k, seed, g);
+        key_gpu = std::make_unique<lpn_weight>(w, security_level::everyday_80, *basis_gpu, seed, hint, g, gw);
+        // Verify gpu_m31_gemm on edge residues (0, 1, 2^30-1, 2^30, M31-1)
+        const int64_t gm = 67, gk = 1024, gn = 71;
+        std::vector<uint32_t> ma((size_t) gm * gk), mb((size_t) gk * gn), mc_gpu;
+        const uint32_t edges[6] = {0u, 1u, (M31 - 1) / 2, (M31 + 1) / 2, M31 - 1, 0x12345678u};
+        for (size_t i = 0; i < ma.size(); ++i) ma[i] = i < 128 ? edges[i % 6] : (uint32_t) (stream.next() % M31);
+        for (size_t i = 0; i < mb.size(); ++i) mb[i] = i < 128 ? edges[(i * 5 + 1) % 6] : (uint32_t) (stream.next() % M31);
+        bool gok = gpu_m31_gemm(g, gm, gk, gn, ma.data(), mb.data(), mc_gpu, nullptr, err);
+        bool gemm_exact = gok && mc_gpu.size() == (size_t) gm * gn;
+        for (int64_t r = 0; gemm_exact && r < gm; ++r) {
+            for (int64_t c = 0; gemm_exact && c < gn; ++c) {
+                uint64_t acc = 0;
+                for (int64_t z = 0; z < gk; ++z) {
+                    uint64_t p = (uint64_t) ma[r * gk + z] * mb[z * gn + c];
+                    p = (p & M31) + (p >> 31);
+                    p = (p & M31) + (p >> 31);
+                    if (p >= M31) p -= M31;
+                    acc += p;
+                }
+                acc = (acc & M31) + (acc >> 31);
+                acc = (acc & M31) + (acc >> 31);
+                if (acc >= M31) acc -= M31;
+                gemm_exact &= mc_gpu[r * gn + c] == (uint32_t) acc;
+            }
+        }
+        check(gemm_exact, "gpu_m31_gemm_matches_cpu_exact_with_edge_residues");
     }
 #endif
-    lpn_weight key(w, security_level::everyday_80, basis, seed, hint);
+    lpn_weight & key = key_gpu ? *key_gpu : key_cpu;
+    for (int rows : {3, 16, 64, 144}) {
+        std::vector<int32_t> x((size_t) rows * (size_t) w.k);
+        for (auto & v : x) v = int(stream.next() % 256) - 128;
+        auto batch = key.mask(x.data(), rows);
+        auto expected = [&](const lpn_batch & b, std::vector<uint32_t> & y, std::vector<int64_t> & exact) {
+            y.resize((size_t) rows * (size_t) n);
+            exact.resize((size_t) rows * (size_t) n);
+            std::vector<int8_t> wi;
+            tern_weight_decode_all(w, wi);
+            for (int i = 0; i < rows; ++i)
+                for (int j = 0; j < n; ++j) {
+                    int64_t ym = 0, z = 0;
+                    for (int c = 0; c < w.k; ++c) {
+                        ym += int64_t(b.masked[(size_t) i * w.k + c]) * wi[(size_t) j * w.k + c];
+                        z += x[(size_t) i * w.k + c] * wi[(size_t) j * w.k + c];
+                    }
+                    y[(size_t) i * n + j] = (uint32_t) ((ym % M31 + M31) % M31);
+                    exact[(size_t) i * n + j] = z;
+                }
+        };
+        std::vector<uint32_t> y;
+        std::vector<int64_t> exact;
+        expected(batch, y, exact);
+        cmlwe_shares sh;
+        std::vector<int64_t> clear_got;
+        bool ok = key.settle(std::move(batch), y, &sh, &clear_got);
+        for (size_t i = 0; ok && i < y.size(); ++i) {
+            uint64_t v = (sh.z[0][i] + sh.z[1][i] + sh.z[2][i]) % P61_PRIME;
+            ok = (v > P61_PRIME / 2 ? int64_t(v) - int64_t(P61_PRIME) : int64_t(v)) == exact[i] && clear_got[i] == exact[i];
+        }
+        if (key_gpu) {
+            auto batch_cpu = key_cpu.mask(x.data(), rows);
+            cmlwe_shares sh_cpu;
+            std::vector<int64_t> clear_cpu;
+            bool ok_cpu = key_cpu.settle(std::move(batch_cpu), y, &sh_cpu, &clear_cpu);
+            ok = ok && ok_cpu && sh.z == sh_cpu.z && clear_got == clear_cpu;
+        }
+        check(ok, rows == 3 ? "sealed_lpn_shares_reconstruct_exact_signed_product" : "gpu_lpn_mask_and_correction_matches_cpu_bit_exact");
+    }
     constexpr int rows = 3;
     std::vector<int32_t> x(rows * w.k);
     for (auto & v : x) v = int(stream.next() % 256) - 128;
-    auto batch = key.mask(x.data(), rows);
-    auto expected = [&](const lpn_batch & b, std::vector<uint32_t> & y, std::vector<int64_t> & exact) {
+    auto first_b = key.mask(x.data(), rows);
+    const auto first_masked = first_b.masked;
+    auto expected_small = [&](const lpn_batch & b, std::vector<uint32_t> & y, std::vector<int64_t> & exact) {
         y.resize(rows * n);
         exact.resize(rows * n);
         std::vector<int8_t> wi;
@@ -276,17 +353,12 @@ static int test_lpn(bool require_gpu) {
     };
     std::vector<uint32_t> y;
     std::vector<int64_t> exact;
-    expected(batch, y, exact);
+    expected_small(first_b, y, exact);
     cmlwe_shares sh;
-    bool ok = key.settle(std::move(batch), y, &sh, nullptr);
-    for (size_t i = 0; ok && i < y.size(); ++i) {
-        uint64_t v = (sh.z[0][i] + sh.z[1][i] + sh.z[2][i]) % P61_PRIME;
-        ok = (v > P61_PRIME / 2 ? int64_t(v) - int64_t(P61_PRIME) : int64_t(v)) == exact[i];
-    }
-    check(ok, "sealed_lpn_shares_reconstruct_exact_signed_product");
+    check(key.settle(std::move(first_b), y, &sh, nullptr), "lpn_settle_before_freshness_check");
     auto next = key.mask(x.data(), rows);
-    check(batch.masked != next.masked, "fresh_sparse_mask_for_repeated_input");
-    expected(next, y, exact);
+    check(first_masked != next.masked, "fresh_sparse_mask_for_repeated_input");
+    expected_small(next, y, exact);
     auto bad = y;
     bad[0] = (bad[0] + 1) % M31;
     std::vector<int64_t> clear{42};
@@ -294,6 +366,8 @@ static int test_lpn(bool require_gpu) {
     check(!key.settle(std::move(next), bad, &sh, &clear) && clear == std::vector<int64_t>{42} && sh.z == original_shares &&
               !key.settle(std::move(next), y, nullptr, &clear),
           "rejects_forged_lpn_output_before_unmask");
+    key_gpu.reset();
+    basis_gpu.reset();
 #ifdef DPW_HAVE_GPU
     if (g) {
         gpu_weight_free(gw);

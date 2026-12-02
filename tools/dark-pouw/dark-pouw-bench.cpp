@@ -229,7 +229,7 @@ static bool bench_lpn(const tern_weight & w, const std::string & name, const std
     digest public_seed{}, private_seed{};
     private_seed.fill(77);
     const double setup_start = now_ms();
-    lpn_basis basis(w.k, public_seed);
+    lpn_basis basis(w.k, public_seed, g);
     hint_gemm_fn gemm;
     double hint_gpu_ms = 0;
 #ifdef DPW_HAVE_GPU
@@ -242,7 +242,7 @@ static bool bench_lpn(const tern_weight & w, const std::string & name, const std
             return true;
         };
 #endif
-    lpn_weight key(w, sec, basis, private_seed, gemm);
+    lpn_weight key(w, sec, basis, private_seed, gemm, g, gw);
     const double setup_ms = now_ms() - setup_start;
     merkle wt;
     auto reg = register_weight_ptq1(w, &wt);
@@ -254,6 +254,7 @@ static bool bench_lpn(const tern_weight & w, const std::string & name, const std
         const double mask_start = now_ms();
         auto batch = key.mask(x.data(), t);
         const double mask_ms = now_ms() - mask_start;
+        const double mask_gpu_ms = batch.gpu_ms;
         job.a = std::move(batch.masked);
         job.a.resize(job.m * w.k);
         header h;
@@ -263,11 +264,18 @@ static bool bench_lpn(const tern_weight & w, const std::string & name, const std
         job.commit(h, reg);
         double commit = now_ms() - start;
         start = now_ms();
-        auto op = lpn_prepare(job, h);
+        auto op = lpn_prepare(job, h, g);
         double prep = now_ms() - start;
         const uint64_t target = UINT64_MAX >> 20;
         lpn_result ref, result;
-        if (cpu) ref = lpn_solve(job, h, w, op, t, target, nullptr, nullptr);
+        if (cpu) {
+            auto op_cpu = lpn_prepare(job, h, nullptr);
+            if (g && (op_cpu.a1 != op.a1 || op_cpu.pl != op.pl || op_cpu.fr != op.fr)) {
+                fprintf(stderr, "LPN GPU prepare differs from CPU for %s at T=%lld\n", name.c_str(), (long long) t);
+                return false;
+            }
+            ref = lpn_solve(job, h, w, op_cpu, t, target, nullptr, nullptr);
+        }
         if (g) {
             for (int i = 0; i < reps; ++i) {
                 auto next = lpn_solve(job, h, w, op, t, target, g, gw);
@@ -299,12 +307,12 @@ static bool bench_lpn(const tern_weight & w, const std::string & name, const std
                 }
                 if (clear[row * w.n + col] != expected) return false;
             }
-        printf("%s T=%lld LPN t=%d, commit %.2f prep %.2f mine %.2f (kernel %.2f) denoise %.2f ms, proof verified\n", name.c_str(), (long long)t,
-               profile.errors, commit, prep, result.mine_ms, result.kernel_ms, result.denoise_ms);
+        printf("%s T=%lld LPN t=%d, mask %.2f (gpu %.2f) commit %.2f prep %.2f mine %.2f (kernel %.2f) denoise %.2f settle %.2f ms, proof verified\n",
+               name.c_str(), (long long)t, profile.errors, mask_ms, mask_gpu_ms, commit, prep, result.mine_ms, result.kernel_ms, result.denoise_ms, settle_ms);
         js << (first ? "" : ",\n") << "    {\"tensor\": \"" << name << "\", \"K\": " << w.k << ", \"N\": " << w.n << ", \"T\": " << t
            << ", \"M_pad\": " << job.m << ", \"n_planes\": 1, \"planes_measured\": 1, \"t_errors\": " << profile.errors
            << ", \"hint_bytes\": " << key.hint_bytes() << ", \"ms\": {\"setup_once\": " << setup_ms << ", \"hint_gpu\": " << hint_gpu_ms
-           << ", \"mask_and_correction\": " << mask_ms << ", \"settle_unmask\": " << settle_ms << ", \"commit\": " << commit
+           << ", \"mask_and_correction\": " << mask_ms << ", \"mask_gpu\": " << mask_gpu_ms << ", \"settle_unmask\": " << settle_ms << ", \"commit\": " << commit
            << ", \"prep_per_plane\": " << prep << ", \"gpu_mine_per_plane\": " << result.kernel_ms << ", \"mine_wall\": " << result.mine_ms
            << ", \"denoise_per_plane\": " << result.denoise_ms << "}, \"subtiles\": " << result.stats.subtiles
            << ", \"best_ticket\": " << result.stats.best

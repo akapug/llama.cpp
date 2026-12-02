@@ -1,0 +1,173 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+// Exact M31 (p = 2^31 - 1) 64x64 matrix multiply:
+//   mode 0: C = A * B (mod M31)
+//   mode 1: C = A * B + signed31(X_i32) (mod M31)
+//   mode 2: C = C - A * B (mod M31)
+
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_control_flow_attributes : require
+#ifdef DPW_DOT4
+#extension GL_EXT_integer_dot_product : require
+#endif
+
+#define NT   256
+#define TM   64
+#define TN   64
+#define KC   16
+#define M31  0x7FFFFFFFu
+#define SAS  68
+
+layout(local_size_x = NT, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Args {
+    uint M;
+    uint K;
+    uint N;
+    uint mode;
+} args;
+
+layout(std430, binding = 0) readonly buffer BufA { uint a[]; };
+layout(std430, binding = 1) readonly buffer BufB { uint b[]; };
+layout(std430, binding = 2) readonly buffer BufX { int  x[]; };
+layout(std430, binding = 3) buffer BufC          { uint c[]; };
+
+shared uint sa[4 * 4 * SAS];
+shared uvec4 sb[4 * 4 * 16];
+
+uint red31_u64(uint64_t u) {
+    uint64_t r = (u & 0x7FFFFFFFUL) + (u >> 31);
+    r = (r & 0x7FFFFFFFUL) + (r >> 31);
+    uint ru = uint(r);
+    return ru >= M31 ? (ru - M31) : ru;
+}
+
+uint add31(uint x0, uint y0) {
+    uint s = x0 + y0;
+    return s >= M31 ? (s - M31) : s;
+}
+
+uint sub31(uint x0, uint y0) {
+    return x0 >= y0 ? (x0 - y0) : (M31 - y0 + x0);
+}
+
+uint signed31(int v) {
+    return v < 0 ? (M31 + uint(v)) : uint(v);
+}
+
+void main() {
+    const uint tg_col = gl_WorkGroupID.x * TN;
+    const uint tg_row = gl_WorkGroupID.y * TM;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint tx = tid & 15u;
+    const uint ty = tid >> 4;
+
+    uint64_t p_acc[16];
+    [[unroll]] for (int q = 0; q < 16; ++q) {
+        p_acc[q] = 0UL;
+    }
+
+    const uint SH[7] = uint[7](0u, 8u, 16u, 24u, 1u, 9u, 17u);
+    uint chunk = 0u;
+    for (uint k0 = 0u; k0 < args.K; k0 += KC, ++chunk) {
+        barrier();
+        // Load A (64 x 16 u32) -> 4 unsigned u8 byte-packed limbs in sa
+        {
+            const uint k4 = tid & 3u;
+            const uint row = tid >> 2;
+            const uint gr = tg_row + row;
+            const uint gk = k0 + 4u * k4;
+            uint v0 = 0u, v1 = 0u, v2 = 0u, v3 = 0u;
+            if (gr < args.M) {
+                const uint g = gr * args.K + gk;
+                if (gk < args.K)      v0 = a[g];
+                if (gk + 1u < args.K) v1 = a[g + 1u];
+                if (gk + 2u < args.K) v2 = a[g + 2u];
+                if (gk + 3u < args.K) v3 = a[g + 3u];
+            }
+            sa[(0u * 4u + k4) * SAS + row] = (v0 & 0xFFu) | ((v1 & 0xFFu) << 8) | ((v2 & 0xFFu) << 16) | ((v3 & 0xFFu) << 24);
+            sa[(1u * 4u + k4) * SAS + row] = ((v0 >> 8) & 0xFFu) | (((v1 >> 8) & 0xFFu) << 8) | (((v2 >> 8) & 0xFFu) << 16) | (((v3 >> 8) & 0xFFu) << 24);
+            sa[(2u * 4u + k4) * SAS + row] = ((v0 >> 16) & 0xFFu) | (((v1 >> 16) & 0xFFu) << 8) | (((v2 >> 16) & 0xFFu) << 16) | (((v3 >> 16) & 0xFFu) << 24);
+            sa[(3u * 4u + k4) * SAS + row] = ((v0 >> 24) & 0xFFu) | (((v1 >> 24) & 0xFFu) << 8) | (((v2 >> 24) & 0xFFu) << 16) | (((v3 >> 24) & 0xFFu) << 24);
+        }
+        // Load B (16 x 64 u32) -> 4 unsigned u8 byte-packed limbs in sb
+        {
+            const uint col = tid & 63u;
+            const uint k4 = tid >> 6;
+            const uint gk = k0 + 4u * k4;
+            const uint gc = tg_col + col;
+            uint f0 = 0u, f1 = 0u, f2 = 0u, f3 = 0u;
+            if (gc < args.N) {
+                if (gk < args.K)      f0 = b[gk * args.N + gc];
+                if (gk + 1u < args.K) f1 = b[(gk + 1u) * args.N + gc];
+                if (gk + 2u < args.K) f2 = b[(gk + 2u) * args.N + gc];
+                if (gk + 3u < args.K) f3 = b[(gk + 3u) * args.N + gc];
+            }
+            const uint c4 = col >> 2;
+            const uint cl = col & 3u;
+            sb[(0u * 4u + k4) * 16u + c4][cl] = (f0 & 0xFFu) | ((f1 & 0xFFu) << 8) | ((f2 & 0xFFu) << 16) | ((f3 & 0xFFu) << 24);
+            sb[(1u * 4u + k4) * 16u + c4][cl] = ((f0 >> 8) & 0xFFu) | (((f1 >> 8) & 0xFFu) << 8) | (((f2 >> 8) & 0xFFu) << 16) | (((f3 >> 8) & 0xFFu) << 24);
+            sb[(2u * 4u + k4) * 16u + c4][cl] = ((f0 >> 16) & 0xFFu) | (((f1 >> 16) & 0xFFu) << 8) | (((f2 >> 16) & 0xFFu) << 16) | (((f3 >> 16) & 0xFFu) << 24);
+            sb[(3u * 4u + k4) * 16u + c4][cl] = ((f0 >> 24) & 0xFFu) | (((f1 >> 24) & 0xFFu) << 8) | (((f2 >> 24) & 0xFFu) << 16) | (((f3 >> 24) & 0xFFu) << 24);
+        }
+        barrier();
+
+        [[unroll]] for (uint s = 0u; s < 7u; ++s) {
+            uint d[16];
+            [[unroll]] for (int q = 0; q < 16; ++q) {
+                d[q] = 0u;
+            }
+            const uint ba_lo = s >= 3u ? (s - 3u) : 0u;
+            const uint ba_hi = min(s, 3u);
+            [[unroll]] for (uint ba = 0u; ba < 4u; ++ba) {
+                if (ba >= ba_lo && ba <= ba_hi) {
+                    const uint bb = s - ba;
+                    [[unroll]] for (uint k4 = 0u; k4 < 4u; ++k4) {
+                        const uvec4 bv4 = sb[(bb * 4u + k4) * 16u + tx];
+                        [[unroll]] for (int rx = 0; rx < 4; ++rx) {
+                            const uint av = sa[(ba * 4u + k4) * SAS + ty + uint(rx) * 16u];
+                            [[unroll]] for (int ry = 0; ry < 4; ++ry) {
+                                const uint bv = bv4[ry];
+#ifdef DPW_DOT4
+                                d[rx * 4 + ry] = dotPacked4x8AccSatEXT(av, bv, d[rx * 4 + ry]);
+#else
+                                uint sum = d[rx * 4 + ry];
+                                [[unroll]] for (int e = 0; e < 4; ++e) {
+                                    sum += ((av >> (8 * e)) & 255u) * ((bv >> (8 * e)) & 255u);
+                                }
+                                d[rx * 4 + ry] = sum;
+#endif
+                            }
+                        }
+                    }
+                }
+            }
+            const uint sh = SH[s];
+            [[unroll]] for (int q = 0; q < 16; ++q) {
+                p_acc[q] += uint64_t(d[q]) << sh;
+            }
+        }
+        if ((chunk & 63u) == 63u) {
+            [[unroll]] for (int q = 0; q < 16; ++q) {
+                p_acc[q] = uint64_t(red31_u64(p_acc[q]));
+            }
+        }
+    }
+
+    [[unroll]] for (int rx = 0; rx < 4; ++rx) {
+        const uint row = tg_row + ty + uint(rx) * 16u;
+        if (row >= args.M) continue;
+        [[unroll]] for (int ry = 0; ry < 4; ++ry) {
+            const uint col = tg_col + 4u * tx + uint(ry);
+            if (col >= args.N) continue;
+            const uint oi = row * args.N + col;
+            uint v = red31_u64(p_acc[rx * 4 + ry]);
+            if (args.mode == 1u) {
+                v = add31(v, signed31(x[oi]));
+            } else if (args.mode == 2u) {
+                v = sub31(c[oi], v);
+            }
+            c[oi] = v;
+        }
+    }
+}

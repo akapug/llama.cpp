@@ -560,19 +560,22 @@ struct lpn_job {
     void commit(header & h, const registered_ptq1_weight & weight);
 };
 
+struct gpu_ctx;
+struct gpu_weight;
+struct gpu_m31_buf;
+
 struct lpn_operands {
     std::vector<uint32_t> a1, pl, fr;
+    std::vector<uint32_t> el, er; // M x R and R x K (row-major) for rank-128 GPU denoise
 };
 void lpn_midstate(const header & h, uint64_t mid[25]);
-lpn_operands lpn_prepare(const lpn_job & job, const header & h);
+lpn_operands lpn_prepare(const lpn_job & job, const header & h, gpu_ctx * g = nullptr);
 void lpn_mine_cpu(const lpn_job & job, const header & h, const tern_weight & w, const lpn_operands & op, uint64_t target,
                   std::vector<uint32_t> & c, mine_stats & st);
 using lpn_gemm_fn = std::function<void(const uint32_t *, int64_t, int64_t, std::vector<uint32_t> &)>;
 void lpn_denoise(const lpn_job & job, const tern_weight & w, const lpn_operands & op, int64_t rows, std::vector<uint32_t> & c,
                  const lpn_gemm_fn & gpu = {});
 
-struct gpu_ctx;
-struct gpu_weight;
 struct lpn_result {
     std::vector<uint32_t> y;
     mine_stats stats;
@@ -594,6 +597,7 @@ bool lpn_verify(const header & h, int64_t m, const registered_ptq1_weight & w, c
 
 struct lpn_batch {
     std::vector<uint32_t> masked;
+    double gpu_ms = 0;
 
   private:
     friend class lpn_weight;
@@ -605,18 +609,24 @@ struct lpn_batch {
 
 class lpn_basis {
   public:
-    lpn_basis(int64_t k, const digest & public_seed);
+    lpn_basis(int64_t k, const digest & public_seed, gpu_ctx * g = nullptr);
+    ~lpn_basis();
+    lpn_basis(const lpn_basis &) = delete;
+    lpn_basis & operator=(const lpn_basis &) = delete;
 
   private:
     friend class lpn_weight;
     int64_t k;
     std::vector<uint32_t> lt;
+    gpu_m31_buf * g_lt = nullptr;
 };
 
 // The registered weight, its packed storage and the public basis must stay immutable for this key's lifetime.
 class lpn_weight {
   public:
-    lpn_weight(const tern_weight & w, security_level sec, const lpn_basis & basis, const digest & secret_seed, const hint_gemm_fn & gpu = {});
+    lpn_weight(const tern_weight & w, security_level sec, const lpn_basis & basis, const digest & secret_seed,
+               const hint_gemm_fn & gpu = {}, gpu_ctx * g = nullptr, gpu_weight * gw = nullptr);
+    ~lpn_weight();
     lpn_weight(const lpn_weight &) = delete;
     lpn_weight & operator=(const lpn_weight &) = delete;
     // Serialized by the caller. Only one outstanding batch can be settled.
@@ -624,6 +634,7 @@ class lpn_weight {
     bool settle(lpn_batch && batch, const std::vector<uint32_t> & y, cmlwe_shares * sealed, std::vector<int64_t> * clear);
     size_t hint_bytes() const { return ltw.size() * sizeof(uint32_t); }
     uint64_t bound() const { return output_bound; }
+    bool has_gpu_mask() const { return g_ctx != nullptr && g_weight != nullptr && g_ltw != nullptr && g_wprobe != nullptr; }
 
   private:
     int64_t k, n;
@@ -636,6 +647,10 @@ class lpn_weight {
     const tern_weight & weight;
     std::vector<uint32_t> ltw;
     std::array<std::vector<uint32_t>, 3> probe, wprobe;
+    gpu_ctx * g_ctx = nullptr;
+    gpu_weight * g_weight = nullptr;
+    gpu_m31_buf * g_ltw = nullptr;
+    gpu_m31_buf * g_wprobe = nullptr;
 };
 
 } // namespace dpw

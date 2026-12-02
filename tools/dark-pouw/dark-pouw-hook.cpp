@@ -224,19 +224,25 @@ weight_entry & get_weight(const ggml_tensor * w) {
     }
 #endif
     if (S->lpn) {
+        gpu_ctx * g = nullptr;
+        gpu_weight * gw = nullptr;
+#ifdef DPW_HAVE_GPU
+        g = S->g;
+        gw = e.gw;
+        if (g && !gw) GGML_ABORT("dark-pouw: GPU weight upload failed");
+#endif
         auto & basis = S->bases[e.w.k];
-        if (!basis) basis = std::make_unique<lpn_basis>(e.w.k, draw("lpn/public", e.w.k));
+        if (!basis) basis = std::make_unique<lpn_basis>(e.w.k, draw("lpn/public", e.w.k), g);
         hint_gemm_fn gemm;
 #ifdef DPW_HAVE_GPU
-        if (S->g && !e.gw) GGML_ABORT("dark-pouw: GPU weight upload failed");
-        if (e.gw)
+        if (gw)
             gemm = [&](const int8_t * a, int64_t rows, std::vector<int32_t> & out) {
                 std::string err;
-                return gpu_int8_gemm(S->g, e.gw, a, rows, out, nullptr, err);
+                return gpu_int8_gemm(g, gw, a, rows, out, nullptr, err);
             };
 #endif
         e.ptq1 = register_weight_ptq1(e.w, &e.w_reg_tree);
-        e.lpn = std::make_unique<lpn_weight>(e.w, S->sec, *basis, draw("lpn/weight", S->weights.size()), gemm);
+        e.lpn = std::make_unique<lpn_weight>(e.w, S->sec, *basis, draw("lpn/weight", S->weights.size()), gemm, g, gw);
         S->hints_bytes_used += e.lpn->hint_bytes();
         ++S->hints_cached;
     } else {
@@ -666,20 +672,20 @@ void compute_lpn(weight_entry & we, const std::vector<int32_t> & xi, int64_t row
     t0 = now_ms();
     job.commit(h, we.ptq1);
     ms.commit = now_ms() - t0;
-    t0 = now_ms();
-    auto op = lpn_prepare(job, h);
-    ms.prep = now_ms() - t0;
     gpu_ctx * g = nullptr;
     gpu_weight * gw = nullptr;
 #ifdef DPW_HAVE_GPU
     g = S->g;
     gw = we.gw;
 #endif
+    t0 = now_ms();
+    auto op = lpn_prepare(job, h, g);
+    ms.prep = now_ms() - t0;
     const uint64_t target = UINT64_MAX >> S->target_bits;
     auto result = lpn_solve(job, h, we.w, op, rows, target, g, gw);
     ms.mine = result.mine_ms;
     ms.denoise = result.denoise_ms;
-    S->gpu_kernel_ms += result.kernel_ms;
+    S->gpu_kernel_ms += batch.gpu_ms + result.kernel_ms;
     t0 = now_ms();
     if (S->verify_tiles) {
         auto proof = lpn_open(job, h, we.w, we.w_reg_tree, result.stats);
