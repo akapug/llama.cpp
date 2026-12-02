@@ -46,9 +46,30 @@ static bool invertible_ref(std::vector<uint32_t> a, int r, uint32_t p) {
     return true;
 }
 
+static int rank_ref(const uint8_t * m, int rows, int cols, uint32_t p) {
+    std::vector<uint32_t> a((size_t) rows * cols);
+    for (size_t q = 0; q < a.size(); ++q) a[q] = m[q] % p;
+    int rank = 0;
+    for (int col = 0; col < cols && rank < rows; ++col) {
+        int piv = -1;
+        for (int row = rank; row < rows && piv < 0; ++row) if (a[(size_t) row * cols + col]) piv = row;
+        if (piv < 0) continue;
+        for (int k = 0; k < cols; ++k) std::swap(a[(size_t) piv * cols + k], a[(size_t) rank * cols + k]);
+        uint32_t inv = 1;
+        for (uint32_t e = p - 2, b = a[(size_t) rank * cols + col]; e; e >>= 1, b = b * b % p) if (e & 1) inv = inv * b % p;
+        for (int row = 0; row < rows; ++row) {
+            if (row == rank || a[(size_t) row * cols + col] == 0) continue;
+            const uint32_t c = a[(size_t) row * cols + col] * inv % p;
+            for (int k = col; k < cols; ++k) a[(size_t) row * cols + k] = (a[(size_t) row * cols + k] + (p - c) * a[(size_t) rank * cols + k]) % p;
+        }
+        ++rank;
+    }
+    return rank;
+}
+
 static int invertibility_vs_reference() {
     xs g{0x1234567ULL};
-    int bad = 0, singular_seen = 0;
+    int bad = 0, bad_rk = 0, singular_seen = 0;
     for (int pi = 0; pi < 9; ++pi) {
         const uint32_t p = PRIMES[pi];
         for (int trial = 0; trial < 40; ++trial) {
@@ -64,10 +85,18 @@ static int invertibility_vs_reference() {
             const bool want = invertible_ref(std::vector<uint32_t>(m.begin(), m.end()), r, p);
             singular_seen += !want;
             bad += is_invertible(m.data(), r, p) != want;
+            bad_rk += rank_rect_mod_p(m.data(), r, r, p) != rank_ref(m.data(), r, r, p);
+        }
+        // Rectangular matrices (including Kronecker shapes 16x32, 64x4, 4x64)
+        const std::pair<int, int> rects[] = {{16, 32}, {64, 4}, {4, 64}, {32, 32}, {16, 16}};
+        for (auto rc : rects) {
+            std::vector<uint8_t> m((size_t) rc.first * rc.second);
+            for (auto & v : m) v = (uint8_t) (g.next() % 256); // intentionally unreduced mod p
+            bad_rk += rank_rect_mod_p(m.data(), rc.first, rc.second, p) != rank_ref(m.data(), rc.first, rc.second, p);
         }
     }
-    printf("is_invertible vs reference: %d mismatches over 360 matrices (%d singular)\n", bad, singular_seen);
-    return bad == 0 && singular_seen >= 180 ? 0 : 1;
+    printf("is_invertible vs reference: %d mismatches over 360 matrices (%d singular); rank_rect_mod_p mismatches: %d\n", bad, singular_seen, bad_rk);
+    return bad == 0 && bad_rk == 0 && singular_seen >= 180 ? 0 : 1;
 }
 
 int main(int argc, char ** argv) {

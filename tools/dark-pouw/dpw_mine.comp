@@ -196,15 +196,30 @@ uint64_t ticket_full(uint64_t meta0, uint su, uint sv) {
     [[unroll]] for (int q = 0; q < 25; ++q) {
         a[q] = mid[q];
     }
-    for (uint w = 0u; w < 17u; ++w) {
-        a[w] ^= tail_word(8u * w, meta0, su, sv);
+    a[0] ^= meta0;
+    uint64_t carry = uint64_t(su) | (uint64_t(sv) << 8);
+    const uint base_row = su * 16u;
+    const uint col_w = (sv * 16u) >> 2;
+    [[unroll]] for (uint r = 0u; r < 8u; ++r) {
+        const uint row_w = (base_row + r) * (R / 4) + col_w;
+        const uint64_t v0 = uint64_t(tile[row_w]) | (uint64_t(tile[row_w + 1u]) << 32);
+        const uint64_t v1 = uint64_t(tile[row_w + 2u]) | (uint64_t(tile[row_w + 3u]) << 32);
+        a[1u + 2u * r] ^= carry | (v0 << 16);
+        carry = v0 >> 48;
+        a[2u + 2u * r] ^= carry | (v1 << 16);
+        carry = v1 >> 48;
     }
     keccak_p12(a);
-    for (uint w = 0u; w < 16u; ++w) {
-        a[w] ^= tail_word(136u + 8u * w, meta0, su, sv);
+    [[unroll]] for (uint r = 0u; r < 8u; ++r) {
+        const uint row_w = (base_row + 8u + r) * (R / 4) + col_w;
+        const uint64_t v0 = uint64_t(tile[row_w]) | (uint64_t(tile[row_w + 1u]) << 32);
+        const uint64_t v1 = uint64_t(tile[row_w + 2u]) | (uint64_t(tile[row_w + 3u]) << 32);
+        a[2u * r] ^= carry | (v0 << 16);
+        carry = v0 >> 48;
+        a[1u + 2u * r] ^= carry | (v1 << 16);
+        carry = v1 >> 48;
     }
-    a[16] ^= uint64_t(tail_byte(264u, meta0, su, sv)) | (uint64_t(tail_byte(265u, meta0, su, sv)) << 8)
-           | (0x13UL << 16) | (0x80UL << 56);
+    a[16] ^= carry | (0x13UL << 16) | (0x80UL << 56);
     keccak_p12(a);
     return a[0];
 }

@@ -156,14 +156,36 @@ inline ulong dpw_ticket(constant ulong * mid, threadgroup const uchar * tile, ul
     for (int q = 0; q < 25; ++q) {
         a[q] = mid[q];
     }
-    for (int w = 0; w < 17; ++w) {
-        a[w] ^= dpw_tail_word(tile, 8 * w, meta0, su, sv);
+    a[0] ^= meta0;
+    ulong carry = (ulong) su | ((ulong) sv << 8);
+    const uint base_row = su * DPW_SUB;
+    const uint col_off = sv * DPW_SUB;
+    for (uint r = 0; r < 8; ++r) {
+        threadgroup const uchar * p = tile + (base_row + r) * DPW_R + col_off;
+        ulong v0 = 0, v1 = 0;
+        for (int b = 0; b < 8; ++b) {
+            v0 |= (ulong) p[b] << (8 * b);
+            v1 |= (ulong) p[8 + b] << (8 * b);
+        }
+        a[1 + 2 * r] ^= carry | (v0 << 16);
+        carry = v0 >> 48;
+        a[2 + 2 * r] ^= carry | (v1 << 16);
+        carry = v1 >> 48;
     }
     dpw_keccak_p12(a);
-    for (int w = 0; w < 16; ++w) {
-        a[w] ^= dpw_tail_word(tile, 136 + 8 * w, meta0, su, sv);
+    for (uint r = 0; r < 8; ++r) {
+        threadgroup const uchar * p = tile + (base_row + 8 + r) * DPW_R + col_off;
+        ulong v0 = 0, v1 = 0;
+        for (int b = 0; b < 8; ++b) {
+            v0 |= (ulong) p[b] << (8 * b);
+            v1 |= (ulong) p[8 + b] << (8 * b);
+        }
+        a[2 * r] ^= carry | (v0 << 16);
+        carry = v0 >> 48;
+        a[1 + 2 * r] ^= carry | (v1 << 16);
+        carry = v1 >> 48;
     }
-    a[16] ^= (ulong) dpw_tail_byte(tile, 264, meta0, su, sv) | ((ulong) dpw_tail_byte(tile, 265, meta0, su, sv) << 8) | (0x13UL << 16) | (0x80UL << 56);
+    a[16] ^= carry | (0x13UL << 16) | (0x80UL << 56);
     dpw_keccak_p12(a);
     return a[0];
 }
@@ -346,5 +368,177 @@ kernel void dpw_mine(
         bout[tg.y * (N / DPW_R) + tg.x] = o;
     }
 }
+
+#ifdef __METAL_VERSION__
+struct dpw_lift_args {
+    uint rows, K, N, kt, has_q, pad0, pad1, pad2;
+};
+
+kernel void dpw_lift(
+        constant dpw_lift_args & args [[buffer(0)]],
+        device const char  * a   [[buffer(1)]],
+        device const uchar * wb  [[buffer(2)]],
+        device const char  * wq  [[buffer(3)]],
+        device int         * out [[buffer(4)]],
+        uint2 tg  [[threadgroup_position_in_grid]],
+        uint  tid [[thread_index_in_threadgroup]]) {
+    threadgroup char sa[16 * 32];
+    threadgroup char sb[32 * 128];
+    const uint j = tg.x, i = tg.y;
+    const uint tx = tid & 15u, ty = tid >> 4;
+    const uint K = args.K, N = args.N, kt = args.kt;
+    const bool has_q = args.has_q != 0u;
+    const uint row_base = i * 16u;
+
+    int tot[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (uint l = 0; l < kt; ++l) {
+        int slab[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        for (uint c = 0; c < 4u; ++c) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid < 128u) {
+                const uint k4 = tid & 7u, rloc = tid >> 3;
+                const uint grow = row_base + rloc;
+                for (uint b = 0; b < 4u; ++b) {
+                    sa[(c * 0u + k4 * 4u + b) * 16u + rloc] = grow < args.rows ? a[(size_t) grow * K + l * 128u + c * 32u + k4 * 4u + b] : 0;
+                }
+            }
+            const uint col = tid & 127u;
+            const uint gcol = j * 128u + col;
+            device const uchar * blk = wb + ((size_t) gcol * kt + l) * 28u;
+            const uint kk0 = (tid >> 7) * 16u;
+            for (uint kk = 0; kk < 16u; ++kk) {
+                sb[(kk0 + kk) * 128u + col] = gcol < N ? (char) dpw_trit(blk, (int) (c * 32u + kk0 + kk)) : 0;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint kk = 0; kk < 32u; ++kk) {
+                const int av = (int) sa[kk * 16u + ty];
+                for (int y = 0; y < 8; ++y) {
+                    const uint col_loc = 64u * (uint) (y >> 2) + 4u * tx + (uint) (y & 3);
+                    slab[y] += av * (int) sb[kk * 128u + col_loc];
+                }
+            }
+        }
+        if (has_q) {
+            for (int y = 0; y < 8; ++y) {
+                const uint gcol = j * 128u + 64u * (uint) (y >> 2) + 4u * tx + (uint) (y & 3);
+                if (gcol < N) {
+                    tot[y] += slab[y] * (int) wq[(size_t) gcol * kt + l];
+                }
+            }
+        } else {
+            for (int y = 0; y < 8; ++y) tot[y] += slab[y];
+        }
+    }
+    const uint grow = row_base + ty;
+    if (grow < args.rows) {
+        for (int y = 0; y < 8; ++y) {
+            const uint gcol = j * 128u + 64u * (uint) (y >> 2) + 4u * tx + (uint) (y & 3);
+            if (gcol < N) out[(size_t) grow * N + gcol] = tot[y];
+        }
+    }
+}
+
+struct dpw_settle_args {
+    uint K, N, kt, nprobe, has_q, has_m61, chunk_rows, n_chunks;
+};
+
+constant ulong MSL_P61 = (1UL << 61) - (1UL << 54) + 1UL;
+constant ulong MSL_M61 = (1UL << 61) - 1UL;
+inline ulong msl_add_p61(ulong a, ulong b) { ulong s = a + b; return s >= MSL_P61 ? s - MSL_P61 : s; }
+inline ulong msl_sub_p61(ulong a, ulong b) { return a >= b ? a - b : a + MSL_P61 - b; }
+inline ulong msl_add_m61(ulong a, ulong b) { ulong s = a + b; return s >= MSL_M61 ? s - MSL_M61 : s; }
+inline ulong msl_sub_m61(ulong a, ulong b) { return a >= b ? a - b : a + MSL_M61 - b; }
+inline ulong msl_mul_p61_small(ulong v, uint qa) {
+    const ulong plo = (v & 0xFFFFFFFFUL) * (ulong) qa;
+    const ulong phi = (v >> 32) * (ulong) qa + (plo >> 32);
+    const ulong top = phi >> 29;
+    const ulong low = ((phi & 0x1FFFFFFFUL) << 32) | (plo & 0xFFFFFFFFUL);
+    ulong res = low + (top << 54) - top;
+    if (res >= MSL_P61) res -= MSL_P61;
+    if (res >= MSL_P61) res -= MSL_P61;
+    return res;
+}
+inline ulong msl_mul_m61_small(ulong v, uint qa) {
+    const ulong plo = (v & 0xFFFFFFFFUL) * (ulong) qa;
+    const ulong phi = (v >> 32) * (ulong) qa + (plo >> 32);
+    const ulong top = phi >> 29;
+    const ulong low = ((phi & 0x1FFFFFFFUL) << 32) | (plo & 0xFFFFFFFFUL);
+    ulong res = low + top;
+    if (res >= MSL_M61) res -= MSL_M61;
+    if (res >= MSL_M61) res -= MSL_M61;
+    return res;
+}
+
+kernel void dpw_settle_probe(
+        constant dpw_settle_args & args [[buffer(0)]],
+        device const uchar * wb    [[buffer(1)]],
+        device const char  * wq    [[buffer(2)]],
+        device const ulong * vp    [[buffer(3)]],
+        device const ulong * vm    [[buffer(4)]],
+        device ulong       * out_p [[buffer(5)]],
+        device ulong       * out_m [[buffer(6)]],
+        uint2 tg  [[threadgroup_position_in_grid]],
+        uint  e   [[thread_index_in_threadgroup]]) {
+    threadgroup uchar s_wb[8 * 28];
+    threadgroup int   s_sgn[8];
+    threadgroup ulong s_vp[8 * 3];
+    threadgroup ulong s_vm[8 * 3];
+    const uint l = tg.x, chunk = tg.y;
+    const uint K = args.K, N = args.N, kt = args.kt, nprobe = args.nprobe;
+    const bool has_q = args.has_q != 0u, has_m61 = args.has_m61 != 0u;
+    const uint r0 = chunk * args.chunk_rows;
+    const uint r1 = min(N, r0 + args.chunk_rows);
+
+    const uint pw_tbl[5] = {1u, 3u, 9u, 27u, 81u};
+    uint bo, dig;
+    if (e < 80u) { bo = e & 15u; dig = e >> 4; }
+    else if (e < 120u) { bo = 16u + ((e - 80u) & 7u); dig = (e - 80u) >> 3; }
+    else { bo = 24u + ((e - 120u) & 1u); dig = (e - 120u) >> 1; }
+    const uint pw = pw_tbl[dig];
+
+    ulong acc_p[3] = {0, 0, 0}, acc_m[3] = {0, 0, 0};
+    for (uint rb = r0; rb < r1; rb += 8u) {
+        const uint cnt = min(8u, r1 - rb);
+        for (uint b = 0; b < cnt; ++b) {
+            if (e < 28u) s_wb[b * 28u + e] = wb[((size_t) (rb + b) * kt + l) * 28u + e];
+        }
+        if (e < cnt) {
+            const uint row = rb + e;
+            const int qv = has_q ? (int) wq[(size_t) row * kt + l] : 1;
+            s_sgn[e] = qv < 0 ? -1 : (qv > 0 ? 1 : 0);
+            const uint qa = (uint) (qv < 0 ? -qv : qv);
+            for (uint s = 0; s < nprobe; ++s) {
+                s_vp[e * 3u + s] = msl_mul_p61_small(vp[(size_t) row * 4u + s], qa);
+                if (has_m61) s_vm[e * 3u + s] = msl_mul_m61_small(vm[(size_t) row * 4u + s], qa);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint b = 0; b < cnt; ++b) {
+            const int sgn = s_sgn[b];
+            if (sgn == 0) continue;
+            const uint bv = (uint) s_wb[b * 28u + bo];
+            const int tr = (int) ((((bv * pw) & 255u) * 3u) >> 8) - 1;
+            const int ts = tr * sgn;
+            if (ts > 0) {
+                for (uint s = 0; s < nprobe; ++s) {
+                    acc_p[s] = msl_add_p61(acc_p[s], s_vp[b * 3u + s]);
+                    if (has_m61) acc_m[s] = msl_add_m61(acc_m[s], s_vm[b * 3u + s]);
+                }
+            } else if (ts < 0) {
+                for (uint s = 0; s < nprobe; ++s) {
+                    acc_p[s] = msl_sub_p61(acc_p[s], s_vp[b * 3u + s]);
+                    if (has_m61) acc_m[s] = msl_sub_m61(acc_m[s], s_vm[b * 3u + s]);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const size_t oi = ((size_t) chunk * K + (size_t) l * 128u + e) * 4u;
+    for (uint s = 0; s < nprobe; ++s) {
+        out_p[oi + s] = acc_p[s];
+        if (has_m61) out_m[oi + s] = acc_m[s];
+    }
+}
+#endif
 
 #endif

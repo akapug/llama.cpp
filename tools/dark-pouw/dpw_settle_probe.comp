@@ -1,0 +1,188 @@
+// GPU O(K N) settlement probe product: partial sums of W^T * vp mod P61 (and optionally W^T * vm mod M61).
+// Scalar register accumulators (zero dynamic array indexing -> zero scratch spills on RDNA2).
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_control_flow_attributes : require
+
+#define R 128
+#define B 8
+
+layout(local_size_x = R, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Args {
+    uint K;
+    uint N;
+    uint kt;
+    uint nprobe;
+    uint has_q;
+    uint has_m61;
+    uint chunk_rows;
+    uint n_chunks;
+} args;
+
+layout(std430, binding = 0) readonly buffer BufWB  { uint wb[]; };
+layout(std430, binding = 1) readonly buffer BufWQ  { uint wq[]; };
+layout(std430, binding = 2) readonly buffer BufVP  { uint64_t vp[]; };     // N x 4
+layout(std430, binding = 3) readonly buffer BufVM  { uint64_t vm[]; };     // N x 4
+layout(std430, binding = 4) writeonly buffer BufOP { uint64_t out_p[]; };  // n_chunks x K x 4
+layout(std430, binding = 5) writeonly buffer BufOM { uint64_t out_m[]; };  // n_chunks x K x 4
+
+const uint64_t P61 = (1UL << 61) - (1UL << 54) + 1UL;
+const uint64_t M61 = (1UL << 61) - 1UL;
+
+uint64_t add_p61(uint64_t a, uint64_t b) { uint64_t s = a + b; return s >= P61 ? s - P61 : s; }
+uint64_t sub_p61(uint64_t a, uint64_t b) { return a >= b ? a - b : a + P61 - b; }
+uint64_t add_m61(uint64_t a, uint64_t b) { uint64_t s = a + b; return s >= M61 ? s - M61 : s; }
+uint64_t sub_m61(uint64_t a, uint64_t b) { return a >= b ? a - b : a + M61 - b; }
+
+uint64_t mul_p61_small(uint64_t v, uint qa) {
+    const uint64_t vlo = v & 0xFFFFFFFFUL;
+    const uint64_t vhi = v >> 32;
+    const uint64_t plo = vlo * uint64_t(qa);
+    const uint64_t phi = vhi * uint64_t(qa) + (plo >> 32);
+    const uint64_t top = phi >> 29;
+    const uint64_t low = ((phi & 0x1FFFFFFFUL) << 32) | (plo & 0xFFFFFFFFUL);
+    uint64_t res = low + (top << 54) - top;
+    if (res >= P61) res -= P61;
+    if (res >= P61) res -= P61;
+    return res;
+}
+
+uint64_t mul_m61_small(uint64_t v, uint qa) {
+    const uint64_t vlo = v & 0xFFFFFFFFUL;
+    const uint64_t vhi = v >> 32;
+    const uint64_t plo = vlo * uint64_t(qa);
+    const uint64_t phi = vhi * uint64_t(qa) + (plo >> 32);
+    const uint64_t top = phi >> 29;
+    const uint64_t low = ((phi & 0x1FFFFFFFUL) << 32) | (plo & 0xFFFFFFFFUL);
+    uint64_t res = low + top;
+    if (res >= M61) res -= M61;
+    if (res >= M61) res -= M61;
+    return res;
+}
+
+uint byte_at_wq(uint idx) { return (wq[idx >> 2] >> (8u * (idx & 3u))) & 255u; }
+
+shared uint     s_wb[B * 7];
+shared int      s_sgn[B];
+shared uint64_t s_vp0[B], s_vp1[B], s_vp2[B];
+shared uint64_t s_vm0[B], s_vm1[B], s_vm2[B];
+
+void main() {
+    const uint l = gl_WorkGroupID.x;
+    const uint chunk = gl_WorkGroupID.y;
+    const uint e = gl_LocalInvocationID.x;
+    const uint K = args.K;
+    const uint N = args.N;
+    const uint kt = args.kt;
+    const uint nprobe = args.nprobe;
+    const bool has_q = args.has_q != 0u;
+    const bool has_m61 = args.has_m61 != 0u;
+    const bool p3 = nprobe >= 3u;
+
+    const uint r0 = chunk * args.chunk_rows;
+    const uint r1 = min(N, r0 + args.chunk_rows);
+
+    const uint pw_tbl[5] = uint[5](1u, 3u, 9u, 27u, 81u);
+    uint bo, dig;
+    if (e < 80u) {
+        bo = e & 15u;
+        dig = e >> 4;
+    } else if (e < 120u) {
+        bo = 16u + ((e - 80u) & 7u);
+        dig = (e - 80u) >> 3;
+    } else {
+        bo = 24u + ((e - 120u) & 1u);
+        dig = (e - 120u) >> 1;
+    }
+    const uint woff = bo >> 2;
+    const uint bsh = 8u * (bo & 3u);
+    const uint pw = pw_tbl[dig];
+
+    uint64_t ap0 = 0UL, ap1 = 0UL, ap2 = 0UL;
+    uint64_t am0 = 0UL, am1 = 0UL, am2 = 0UL;
+
+    for (uint rb = r0; rb < r1; rb += uint(B)) {
+        const uint cnt = min(uint(B), r1 - rb);
+        if (e < cnt * 7u) {
+            const uint b = e / 7u;
+            const uint w = e % 7u;
+            s_wb[e] = wb[((rb + b) * kt + l) * 7u + w];
+        }
+        if (e < cnt) {
+            const uint row = rb + e;
+            const int qv = has_q ? (int(byte_at_wq(row * kt + l) << 24) >> 24) : 1;
+            s_sgn[e] = qv < 0 ? -1 : (qv > 0 ? 1 : 0);
+            const uint qa = uint(abs(qv));
+            s_vp0[e] = mul_p61_small(vp[row * 4u + 0u], qa);
+            s_vp1[e] = mul_p61_small(vp[row * 4u + 1u], qa);
+            if (p3) s_vp2[e] = mul_p61_small(vp[row * 4u + 2u], qa);
+            if (has_m61) {
+                s_vm0[e] = mul_m61_small(vm[row * 4u + 0u], qa);
+                s_vm1[e] = mul_m61_small(vm[row * 4u + 1u], qa);
+                if (p3) s_vm2[e] = mul_m61_small(vm[row * 4u + 2u], qa);
+            }
+        }
+        barrier();
+
+        if (!has_m61) {
+            for (uint b = 0u; b < cnt; ++b) {
+                const int sgn = s_sgn[b];
+                if (sgn == 0) continue;
+                const uint bv = (s_wb[b * 7u + woff] >> bsh) & 255u;
+                const int tr = int((((bv * pw) & 255u) * 3u) >> 8) - 1;
+                const int ts = tr * sgn;
+                if (ts > 0) {
+                    ap0 = add_p61(ap0, s_vp0[b]);
+                    ap1 = add_p61(ap1, s_vp1[b]);
+                    if (p3) ap2 = add_p61(ap2, s_vp2[b]);
+                } else if (ts < 0) {
+                    ap0 = sub_p61(ap0, s_vp0[b]);
+                    ap1 = sub_p61(ap1, s_vp1[b]);
+                    if (p3) ap2 = sub_p61(ap2, s_vp2[b]);
+                }
+            }
+        } else if (p3) {
+            for (uint b = 0u; b < cnt; ++b) {
+                const int sgn = s_sgn[b];
+                if (sgn == 0) continue;
+                const uint bv = (s_wb[b * 7u + woff] >> bsh) & 255u;
+                const int tr = int((((bv * pw) & 255u) * 3u) >> 8) - 1;
+                const int ts = tr * sgn;
+                if (ts > 0) {
+                    ap0 = add_p61(ap0, s_vp0[b]); ap1 = add_p61(ap1, s_vp1[b]); ap2 = add_p61(ap2, s_vp2[b]);
+                    am0 = add_m61(am0, s_vm0[b]); am1 = add_m61(am1, s_vm1[b]); am2 = add_m61(am2, s_vm2[b]);
+                } else if (ts < 0) {
+                    ap0 = sub_p61(ap0, s_vp0[b]); ap1 = sub_p61(ap1, s_vp1[b]); ap2 = sub_p61(ap2, s_vp2[b]);
+                    am0 = sub_m61(am0, s_vm0[b]); am1 = sub_m61(am1, s_vm1[b]); am2 = sub_m61(am2, s_vm2[b]);
+                }
+            }
+        } else {
+            for (uint b = 0u; b < cnt; ++b) {
+                const int sgn = s_sgn[b];
+                if (sgn == 0) continue;
+                const uint bv = (s_wb[b * 7u + woff] >> bsh) & 255u;
+                const int tr = int((((bv * pw) & 255u) * 3u) >> 8) - 1;
+                const int ts = tr * sgn;
+                if (ts > 0) {
+                    ap0 = add_p61(ap0, s_vp0[b]); ap1 = add_p61(ap1, s_vp1[b]);
+                    am0 = add_m61(am0, s_vm0[b]); am1 = add_m61(am1, s_vm1[b]);
+                } else if (ts < 0) {
+                    ap0 = sub_p61(ap0, s_vp0[b]); ap1 = sub_p61(ap1, s_vp1[b]);
+                    am0 = sub_m61(am0, s_vm0[b]); am1 = sub_m61(am1, s_vm1[b]);
+                }
+            }
+        }
+        barrier();
+    }
+
+    const uint out_idx = (chunk * K + l * uint(R) + e) * 4u;
+    out_p[out_idx + 0u] = ap0;
+    if (nprobe >= 2u) out_p[out_idx + 1u] = ap1;
+    if (p3) out_p[out_idx + 2u] = ap2;
+    if (has_m61) {
+        out_m[out_idx + 0u] = am0;
+        if (nprobe >= 2u) out_m[out_idx + 1u] = am1;
+        if (p3) out_m[out_idx + 2u] = am2;
+    }
+}

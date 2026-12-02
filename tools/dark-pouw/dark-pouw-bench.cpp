@@ -33,7 +33,35 @@ struct loaded_weight {
     tern_weight w;
 };
 
+static bool make_synthetic_ptq1_0(const std::string & spec, loaded_weight & out) {
+    long long k = 0, n = 0;
+    if (sscanf(spec.c_str(), "%lldx%lld", &k, &n) != 2 || k <= 0 || n <= 0 || k % R != 0 || n % R != 0) {
+        fprintf(stderr, "bad synthetic shape %s (want KxN multiples of %d)\n", spec.c_str(), R);
+        return false;
+    }
+    out.name = "synthetic:" + spec;
+    std::vector<float> wf((size_t) n * (size_t) k);
+    std::mt19937_64 rng(0x5A1700ULL ^ (uint64_t) k ^ ((uint64_t) n << 16));
+    for (int64_t r = 0; r < n; ++r) {
+        for (int64_t b = 0; b < k / R; ++b) {
+            const float sc = 0.4f + (float) (rng() % 100) / 150.0f;
+            for (int e = 0; e < R; ++e) {
+                wf[(size_t) r * (size_t) k + (size_t) b * R + e] = (float) ((int) (rng() % 3) - 1) * sc;
+            }
+        }
+    }
+    out.data.resize((size_t) n * (size_t) (k / R) * PTQ1_BLOCK_BYTES);
+    ggml_quantize_chunk(GGML_TYPE_PTQ1_0, wf.data(), out.data.data(), 0, n, k, nullptr);
+    out.w.k = k;
+    out.w.n = n;
+    out.w.blocks = out.data.data();
+    return true;
+}
+
 static bool load_ptq1_0(const std::string & path, const std::string & name, loaded_weight & out) {
+    if (path == "synthetic") {
+        return make_synthetic_ptq1_0(name, out);
+    }
     ggml_context * meta = nullptr;
     gguf_init_params gp = {true, &meta};
     gguf_context * g = gguf_init_from_file(path.c_str(), gp);
@@ -127,7 +155,7 @@ int main(int argc, char ** argv) {
     std::string model, out_json = "results_dark_pouw_bench.json";
     std::vector<std::string> names = {"blk.0.ffn_gate.weight", "blk.0.ffn_down.weight"};
     std::vector<int64_t> Ts = {16, 64, 512, 2048};
-    int L = 127, threads = 0, planes_measured = 1, reps = 3;
+    int L = 127, threads = 0, planes_measured = 1, reps = 3, sec_bits = 128;
     bool cpu = true, gpu = true, cpu_nohash = true;
     int64_t pad = SUB; // job rows = T rounded up to pad (16: sub-tile edge; 128: full row tile)
     for (int i = 1; i < argc; ++i) {
@@ -137,6 +165,7 @@ int main(int argc, char ** argv) {
         else if (a == "--tensors") names = parse_names(next());
         else if (a == "-T") Ts = parse_list(next());
         else if (a == "-L") L = atoi(next());
+        else if (a == "--security") sec_bits = atoi(next());
         else if (a == "-t") threads = atoi(next());
         else if (a == "--planes") planes_measured = atoi(next());
         else if (a == "--reps") reps = atoi(next());
@@ -147,6 +176,7 @@ int main(int argc, char ** argv) {
         else if (a == "-o") out_json = next();
         else { fprintf(stderr, "unknown arg %s\n", a.c_str()); return 2; }
     }
+    const security_level sec = sec_bits == 80 ? security_level::everyday_80 : security_level::standard_128;
     if (model.empty()) {
         fprintf(stderr, "usage: %s -m model.gguf [--tensors a,b] [-T 16,64] [-L 127] [-t threads] [--planes n] [--pad 16|128] [--no-cpu] [--no-gpu] [-o out.json]\n", argv[0]);
         return 2;
@@ -186,9 +216,24 @@ int main(int argc, char ** argv) {
         if (!load_ptq1_0(model, name, lw)) return 1;
         const int64_t K = lw.w.k, N = lw.w.n;
         double t0 = now_ms();
-        if (L > 1) tern_weight_set_scales(lw.w, L);
+        if (L > 1) {
+            tern_weight_set_scales(lw.w, L);
+        } else {
+            const int64_t nb = K / R;
+            lw.w.q.assign((size_t) N * nb, 1);
+            lw.w.row_scale.assign((size_t) N, 1.0f);
+            parallel_for(N, [&](int64_t r) {
+                double sum = 0.0;
+                for (int64_t b = 0; b < nb; ++b) {
+                    const float d = ptq1_0_scale(lw.w.blocks + (size_t) (r * nb + b) * PTQ1_BLOCK_BYTES);
+                    sum += std::fabs((double) d);
+                    lw.w.q[(size_t) (r * nb + b)] = d < 0.0f ? (int8_t) -1 : (int8_t) 1;
+                }
+                lw.w.row_scale[(size_t) r] = (float) (sum / (double) nb);
+            });
+        }
         const double t_scales = now_ms() - t0;
-        const cipher_params cp = choose_params_3pc(K, L);
+        const cipher_params cp = choose_params_3pc_weight(lw.w, 127, 3, 65536, sec);
         t0 = now_ms();
         const std::vector<digest> wl = weight_leaves(lw.w, cp.n_planes);
         merkle_suffix wtree;

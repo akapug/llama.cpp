@@ -46,4 +46,38 @@ bool gpu_mine_plane_begin(gpu_ctx * ctx, int slot, gpu_weight * gw, int64_t m, i
 bool gpu_mine_plane_end(gpu_ctx * ctx, int slot, std::vector<uint8_t> & c_prime, mine_stats & st, std::vector<mine_stats> * per_tile, gpu_run & run,
                         std::string & err);
 
+// Multi-plane batched execution: uploads all planes once and dispatches mine (+ optional GPU_WONLY denoise
+// D * W and optional 7-bit limb lift_limbs * W^T) in a single command buffer submission.
+struct gpu_batch_plane {
+    int t = 0;
+    const uint8_t * a1 = nullptr;
+    const uint8_t * pl = nullptr;
+    const uint8_t * fr = nullptr;
+    const uint8_t * d_rows = nullptr; // optional M x K (A' - A) mod p for GPU_WONLY denoise
+};
+
+struct gpu_batch_out {
+    std::vector<std::vector<uint8_t>> c_primes;
+    std::vector<std::vector<uint8_t>> dw;       // per plane, n_out x N when d_rows != nullptr
+    std::vector<mine_stats> stats;
+    std::vector<std::vector<mine_stats>> per_tile;
+    std::vector<int32_t> lift_acc;              // lift_rows x N when lift_rows > 0
+    double gpu_ms = 0;
+    double wall_ms = 0;
+};
+
+bool gpu_mine_batch(gpu_ctx * ctx, gpu_weight * gw, int64_t m, int64_t k, int64_t n, const header & h,
+                    const std::vector<gpu_batch_plane> & planes, uint64_t target, int flags, int64_t n_out,
+                    const int8_t * lift_limbs, int64_t lift_rows, gpu_batch_out & out, std::string & err);
+// Asynchronous form of gpu_mine_batch (when gpu_async(ctx) is true): overlaps host prep of remaining planes with GPU execution.
+bool gpu_mine_batch_begin(gpu_ctx * ctx, gpu_weight * gw, int64_t m, int64_t k, int64_t n, const header & h,
+                          const std::vector<gpu_batch_plane> & planes, uint64_t target, int flags, int64_t n_out,
+                          const int8_t * lift_limbs, int64_t lift_rows, std::string & err);
+bool gpu_mine_batch_end(gpu_ctx * ctx, gpu_batch_out & out, std::string & err);
+
+// GPU evaluation of W^T * vp mod P61 (and W^T * vm mod M61 when vm != nullptr) for O(K N) settlement.
+bool gpu_weight_probe_products(gpu_ctx * ctx, gpu_weight * gw, int nprobe, const uint64_t * vp, const uint64_t * vm,
+                               std::vector<uint64_t> & wv_p, std::vector<uint64_t> & wv_m,
+                               double * gpu_ms, std::string & err);
+
 } // namespace dpw

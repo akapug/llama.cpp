@@ -1,76 +1,78 @@
-# Dark-PoUW over PTQ1_0: fused K-loop miner, compact mod-Q hints, and verify-before-decrypt hook
+# Dark-PoUW over PTQ1_0: fused K-loop miner, Everyday 80-bit security, GPU settlement, and verify-before-decrypt hook
 
 This tree adds an opt-in Dark-PoUW path to `llama.cpp` for ternary (`PTQ1_0`) weights:
 
-- `tools/dark-pouw/`: the miner and 3-custodian Compact-MLWE library (CPU reference with AArch64 `sdot` and x86 AVX2 / AVX-VNNI `vpdpbusd`, Metal kernel and host driver, Vulkan kernel and async RADV host driver), unit and `#tooth` tests, a kernel benchmark, and a `dlopen`-able `mul_mat` hook.
+- `tools/dark-pouw/`: the miner and 3-custodian Compact-MLWE library (CPU reference with AArch64 `sdot`/NEON and x86 AVX2 / AVX-VNNI `vpdpbusd`, Metal batched kernels and host driver, Vulkan batched kernels and overlapped RADV host driver), unit and `#tooth` tests, a kernel benchmark, and a `dlopen`-able `mul_mat` hook.
 - `include/llama.h`, `src/llama.cpp`, `src/llama-graph.cpp`: `llama_set_mul_mat_hook()` and the `LLAMA_MUL_MAT_HOOK_LIB` loader (57 lines). Without the hook nothing changes.
 
 Build with:
 - Metal (macOS Apple Silicon): `cmake -B build -DGGML_METAL=ON -DLLAMA_DARK_POUW=ON && cmake --build build -j8`
-- Vulkan (Linux Mesa RADV): `cmake -B build -DGGML_VULKAN=ON -DLLAMA_DARK_POUW=ON && cmake --build build -j16` (`dark-pouw-vulkan.cpp`, `dpw_mine.comp`; needs `glslc`).
+- Vulkan (Linux Mesa RADV): `cmake -B build -DGGML_VULKAN=ON -DLLAMA_DARK_POUW=ON && cmake --build build -j16` (`dark-pouw-vulkan.cpp`, `dpw_mine.comp`, `dpw_lift.comp`, `dpw_settle_probe.comp`; needs `glslc`).
 
 ## 1. Protocol (compatible with the `dark-pouw` reference crate)
 
-One matmul `Y = B W` (`B`: `M x K` Compact-MLWE ciphertext residues, `W`: `K x N` public scaled-ternary weights) is mined on CRT prime planes `p_t in {251, 241, 239, 233, 229, 227, 223}` (`6` planes at the default `L = 127`, `5` planes at `L <= 12`). Per plane:
+One matmul `Y = B W` (`B`: `M x K` Compact-MLWE ciphertext residues, `W`: `K x N` public scaled-ternary weights) is mined on CRT prime planes `p_t in {251, 241, 239, 233, 229, 227, 223}` (`6` planes at default `L = 127`, `5` planes at `L = 16` under `DPW_SECURITY=80` or `L <= 12` under `DPW_SECURITY=128`, `4` planes at `L = 1` under `DPW_SECURITY=80`). Per plane:
 
-- **Commitment:** Merkle tree (TurboSHAKE256) over `16 x 128` strips of every `B` plane, concatenated with the cached weight Merkle tree (`job::commit_cached` over `128 x 16` strips of every `W` plane). The root goes into the header `(sigma, eta, root)`.
-- **Noise from the header:** `E_L (M x r)`, `E_R (r x K)`, `F_L (K x r)`, `F_R (r x N)`, `r = 128`, with `E_R` and `F_L` blocks rejection-sampled into `GL_r(F_p)`.
+- **Commitment:** Merkle tree (TurboSHAKE256) over `16 x 128` strips of every `B` plane, concatenated with the cached weight Merkle tree (`job::commit_cached` over `128 x 16` strips of every `W` plane). `merkle::build_split` splices the cached weight subtrees directly with zero suffix copying, using 4-way AVX2 `keccak_p12_x4` (x86-64) and 2-way NEON `keccak_p12_x2` (AArch64).
+- **Noise from the header:** `E_L (M x r)`, `E_R (r x K)`, `F_L (K x r)`, `F_R (r x N)`, `r = 128`, with `E_R` and `F_L` blocks rejection-sampled into `GL_r(F_p)` using LUT modular inverses and stack-allocated Gauss-Jordan checks (`is_invertible`).
 - **Noised operands:** `A' = B + E_L E_R`, `B' = W + F_L F_R`. For every output tile `(i, j)` and K-slab `l` the miner forms `M_{i,l,j} = A'_{i,l} B'_{l,j} mod p` and hashes each `16 x 16` sub-tile: `ticket = TurboSHAKE256(0x13; sigma || eta || root || pad || t,i,l,j,su,sv || sub-tile)`. The smallest ticket wins.
-- **Denoise:** `C = C' - (sum_l P_l) F_R - (A' - B) W` for few active rows (`T < 128`, evaluated directly on the GPU via an unhashed `W`-only pass of the mining kernel on both Vulkan and Metal), or rank-`2r` `C = C' - (B F_L) F_R - E_L (E_R B')` for large batches (`T >= 128`).
-- **Registered winning-tile verification (`verify_tile_registered`):** Before custodian decryption, the winning sub-tile proof (`5,516–5,580 B` at `K = 5120..17408`) opens its `B` strip against the job root and all `8` strips of the winning `128 x 128` weight block `W_{l,j}` against the registered weight root `we.w_reg.root`, checking `block_admissible` over `GF(p_t)` (section 7.2).
-- **Public ciphertext-domain settlement (`settle_ciphertext_gemm`):** Before custodian decryption, the miner lifts the integer CRT wraparound quotient `Z_wrap` (`B_c W = Y_c + Q Z_wrap` over `Z`) and the verifier checks `B_c W = Y_c + Q Z_wrap` in `O(K N)` via dual-prime (`p61`, `M61`) Freivalds with `v2` Fiat–Shamir binding `(root, a_digest, w_digest)`, issuing a `settled_ct` token required by `cmlwe_decrypt_3pc_settled`.
+- **Denoise:** `C = C' - (sum_l P_l) F_R - (A' - B) W` evaluated directly on the GPU in full-correction mode (`flags = DPW_F_Q`, reusing VRAM-resident `P_l` and `F_R` inside the same batched submission), or rank-`2r` `C = C' - (B F_L) F_R - E_L (E_R B')` for large batches (`T >= 128`).
+- **Registered winning-tile verification (`verify_tile_registered`):** Before custodian decryption, `prove_tile_prepared` + `open_weight_block` generate the winning sub-tile proof (`5,516-5,580 B` at `K = 5120..17408`) without regenerating noise, and `verify_tile_registered` checks Merkle paths against `h.root` and `we.w_reg.root` plus SIMD-vectorized `block_admissible` over `GF(p_t)` (section 7.2).
+- **Public ciphertext-domain settlement (`settle_ciphertext_gemm`):** Before custodian decryption, the GPU lifts the exact integer CRT wraparound quotient `Z_wrap` (`B_c W = Y_c + Q Z_wrap` over `Z`) via `dpw_lift` directly against the VRAM-resident `PTQ1_0` weight buffer `we.gw`, and the verifier checks `B_c W = Y_c + Q Z_wrap` in `O(K N)` using GPU probe products `W^T v mod {p61, M61}` (`dpw_settle_probe`) with `v2` Fiat-Shamir binding `(root, a_digest, w_digest)`. Under `standard_128` this runs 3 probes mod `p61` and 3 probes mod `M61` (`<= 2^-180`); under `everyday_80` (when `2 * total_bound < p61`) it runs 2 independent probes mod `p61` alone (`<= 2^-121.9 << 2^-80`), issuing a `settled_ct` token required by `cmlwe_decrypt_3pc_settled`.
 
-The C++ implementation matches the reference Rust crate bit for bit on Merkle roots, `GL_r` noise blocks, denoised `C`, best tickets and coordinates, winner counts, `RunningSum` transcripts, and `dpw_cpp_vectors` at `M = 128, 48, 16` (`llama-dark-pouw-test`).
+The C++ implementation matches the reference Rust crate bit for bit on Merkle roots, `GL_r` noise blocks, denoised `C`, best tickets and coordinates, winner counts, `RunningSum` transcripts, and `dpw_cpp_vectors` at `M = 128, 48, 16` (`llama-dark-pouw-test`), and all four GPU paths (`batch miner`, `batch denoise`, `dpw_lift`, `dpw_settle_probe`) pass live bit-exact self-checks against the CPU reference on both Vulkan RADV and Apple Silicon Metal.
 
 ## 2. Why stock `ggml_mul_mat` cannot mine
 
 A stock GEMM accumulates all of `K` and runs one epilogue. The transcript needs `M_{i,l,j} mod p` and 64 sub-tile hashes for every 128-wide K-slab (`K / 128 = 40..136` epilogues per output tile) inside the K loop. Materializing `(M/128)(K/128)(N/128)` slab tiles to global memory (`87,040` tiles = `1.4 GB` per plane at `T = 2048, 5120 x 17408`) and reading them back to hash is memory-bound, and the dense noised `B' = W + F_L F_R` changes every header so it cannot be precomputed.
 
-## 3. Fused Metal and Vulkan kernels (`dpw_mine`)
+## 3. Batched Metal and Vulkan kernels (`dpw_mine`, `dpw_lift`, `dpw_settle_probe`)
 
-Both `tools/dark-pouw/dark-pouw.metal` (Apple Silicon Metal) and `tools/dark-pouw/dpw_mine.comp` (Vulkan `int8` `dot4` on RADV) fuse slab GEMM, `PTQ1_0` trit + scale decoding, `mod p_t` reduction, `C'` accumulation, and 12-round TurboSHAKE256 ticket hashing in registers/shared memory:
+Both `tools/dark-pouw/dark-pouw.metal` (Apple Silicon Metal) and `tools/dark-pouw/{dpw_mine,dpw_lift,dpw_settle_probe}.comp` (Vulkan `int8` `dot4` on RADV) fuse slab GEMM, `PTQ1_0` trit + scale decoding, `mod p_t` reduction, `C'` accumulation, and 12-round TurboSHAKE256 ticket hashing in registers/shared memory:
 
-- One workgroup/threadgroup (`256` or `512` threads on Metal using `simdgroup_float8x8` matrices; `256` invocations on Vulkan using packed `sdot4`) owns a `TM x 128` output tile (`TM in {16, 32, 64, 128}` on Vulkan; variable `rows_here in {16..128}` on Metal with inactive `sg_r * 32 + a * 8 >= rows_here` matrix tiles skipped) and loops over K-slabs.
-- Per slab it computes `M = [A'_l | P_l] (rows_here x 256) * [W_l ; F_{R,j}] (256 x 128)` with `P_l = A'_l F_{L,l}`, matching `A'_l (W_l + F_{L,l} F_{R,j})` without materializing `B'`. Passing `DPW_F_WONLY` skips the `P_l F_{R,j}` half for standalone `(A' - B) W` checks.
-- `W_l` is read directly from `block_ptq1_0` (`28 B` per 128 trits: `20 B` base-3 `5 trits/byte` + `4 B` tail + `fp16` scale) and multiplied by the integer group scale `q` in shared/threadgroup memory.
-- **Apple Silicon Metal barrier discipline:** After `simdgroup_store(acc[a][b], scr, 8)` into threadgroup scratch, `dark-pouw.metal` fences with `threadgroup_barrier(mem_flags::mem_threadgroup)` (not `simdgroup_barrier`, which does not order asynchronous matrix-coprocessor stores to threadgroup memory on Apple8 GPUs). Both `llama-dark-pouw-test-metal-emu` (`M = 16, 48, 128, 256`) and live Apple M2 Max GPU execution match `mine_plane_cpu` bit for bit across all shapes and batch sizes.
+- **Branchless aligned Keccak absorb (`ticket_full` / `dpw_ticket`):** Replaces per-byte branch loops with direct aligned `uint64_t` loads across the 256-byte sub-tile, cutting single-plane `T = 1..16` mining latency `1.70x-2.05x` on RX 6750 XT (`6.05-8.00 ms -> 3.56-3.97 ms`) and reaching `11.80 TOPS` (`61.87 ms`) at `T = 2048` - faster than stock `ggml` Vulkan (`66.26 ms`).
+- **2-half CPU/GPU overlap + single-submission batching (`gpu_mine_batch_begin` / `gpu_mine_batch_end`):** CPU prepares noise operands for planes `[mid..np)` while the GPU mines + denoises planes `[0..mid)` in a single command buffer, then the GPU mines + denoises `[mid..np)` together with `dpw_lift` (`Z_wrap`) in the second command buffer.
+- **GPU quotient lift (`dpw_lift.comp` / Metal `dpw_lift`):** Computes exact `int8 x PTQ1_0 -> int32` rounded high-limb products for `lift_ciphertext_quotient` directly on the VRAM-resident `PTQ1_0` weight buffer `we.gw` (eliminating full-model CPU `27B` scans on `DPW_SETTLE=1`).
+- **Scalarized zero-spill GPU settle probes (`dpw_settle_probe.comp` / Metal `dpw_settle_probe`):** Evaluates `W^T v mod {p61, M61}` across `<= 8` workgroup chunks per output row using scalar register accumulators (`ap0..ap2, am0..am2`, splitting `has_m61` and `nprobe` outside the inner loop to keep RDNA2 scratch spills at 0 B). Combined with `__divti3`-free `mod_p61_i128_fast` / `mod_m61_i128`, this cuts `DPW_SETTLE=1` settlement from `84.63 ms/call` to `14.14 ms/call` (`6.0x`) under `standard_128` and `9.01 ms/call` under `everyday_80`.
+- **Apple Silicon Metal barrier discipline:** After `simdgroup_store(acc[a][b], scr, 8)` into threadgroup scratch, `dark-pouw.metal` fences with `threadgroup_barrier(mem_flags::mem_threadgroup)`. Both `llama-dark-pouw-test-metal-emu` (`M = 16, 48, 128, 256`) and live Apple M2 Max execution match `mine_plane_cpu` bit for bit across all shapes and batch sizes.
 
 ## 4. `PTQ1_0` group scales and Bernstein 3PC parameter sizing
 
 `Ternary-Bonsai-2.5-27B` `PTQ1_0` stores one FP16 scale `d` per 128-trit group. In `blk.0.ffn_gate` the within-row group-scale ratio drops to `0.59` (median `0.87`), with a ~7% rank-1 residual. The miner folds group scales into exact `int8` entries:
 
-- For `L > 1` (default `L = 127`): `W_int = trit * q` with `q = round(L * d / max_row(|d|))` (`|W_int| <= 127`) and per-row factor `max_row(|d|) / L` applied after decryption.
-- For `L = 1` (pure ternary): `q in {-1, +1}` carries each group's sign while `row_scale[r] = mean_b(|d_{r,b}|)` uses the row-mean magnitude across all `K / 128` groups (fixing the single-block scale bias).
+- For `L > 1` (default `L = 127`, or `L = 16` for 5-plane `everyday_80`): `W_int = trit * q` with `q = round(L * d / max_row(|d|))` (`|W_int| <= L`) and per-row factor `max_row(|d|) / L` applied after decryption.
+- For `L = 1` (pure ternary, 4-plane `everyday_80`): `q in {-1, +1}` carries each group's sign while `row_scale[r] = mean_b(|d_{r,b}|)` uses the row-mean magnitude across all `K / 128` groups.
 
-For the 3-party rotating-dealer combine (`joint_round`, exact whenever `|E W| < Delta / 4` and `|X W_int| <= m_bias`), `choose_params_3pc` and `choose_params_3pc_weight` replace worst-case `L_1` sizing (`7` planes, `D_LWE = 3072`) with proven Bernstein sub-Gaussian tail bounds (`bernstein_tail_log2`, matching `Dec5Plan`):
+For the 3-party rotating-dealer combine (`joint_round`, exact whenever `|E W| < Delta / 4` and `|X W_int| <= m_bias`), `choose_params_3pc` and `choose_params_3pc_weight` bound `Pr[|(E W)_{t,j}| >= Delta / 4]` and `Pr[|(X W_int)_{t,j}| > m_bias]` via Bernstein sub-Gaussian tails (`<= 2^-80` per entry / `<= 2^-64` union over `2^16` entries for `standard_128`; `<= 2^-52` per entry / `<= 2^-36` union for `everyday_80`):
 
-- Each custodian draws centered ternary noise `e_{p,k} in {-1, 0, 1}` (`Var(sum_{p=0}^2 e_{p,k}) = 2`, `|sum_p e_{p,k}| <= 3`). Under worst-case `|W_{k,j}| <= L` and `|X_{t,k}| <= 127`, `choose_params_3pc` bounds `Pr[|(E W)_{t,j}| >= Delta / 4]` and `Pr[|(X W_int)_{t,j}| > m_bias]` below `min(2^-80, 2^-64 / entries)` (`<= 2^-80` per entry and `<= 2^-64` union over `2^16` entries):
+| `K` | `standard_128` `L = 12` | `standard_128` `L = 127` | `everyday_80` `L = 1` | `everyday_80` `L = 16` | `everyday_80` `L = 127` |
+|---:|---:|---:|---:|---:|---:|
+| `5120` | 5 planes (`D = 2560`) | 6 planes (`D = 2560`) | **4 planes (`D = 1216`)** | **5 planes (`D = 1472`)** | 6 planes (`D = 1792`) |
+| `6144` | 5 planes (`D = 2560`) | 6 planes (`D = 2560`) | **4 planes (`D = 1216`)** | **5 planes (`D = 1472`)** | 6 planes (`D = 1792`) |
+| `17408` | 5 planes (`D = 2560`) | 6 planes (`D = 2560`) | **5 planes (`D = 1472`)** | **5 planes (`D = 1472`)** | 6 planes (`D = 1792`) |
 
-| `K` | `L = 1` (pure ternary) | `L = 12` | `L = 63` | `L = 127` (default) |
-|---:|---:|---:|---:|---:|
-| `5120` | 5 planes (`D = 2560`) | 5 planes (`D = 2560`) | 6 planes (`D = 2560`) | 6 planes (`D = 2560`) |
-| `6144` | 5 planes (`D = 2560`) | 5 planes (`D = 2560`) | 6 planes (`D = 2560`) | 6 planes (`D = 2560`) |
-| `17408` | 5 planes (`D = 2560`) | 5 planes (`D = 2560`) | 6 planes (`D = 2560`) | 6 planes (`D = 2560`) |
-
-All 401 routed Bonsai-27B projections run at **6 planes** (`Q_6 = 251 * 241 * 239 * 233 * 229 * 227 = 175,107,974,924,611 ~ 2^47.32`, `D_LWE = 2560`, `Delta = 2^19` at `K <= 6144` and `2^20` at `K = 17408`) instead of 7 planes (`D_LWE = 3072`), while `L <= 12` drops to **5 planes** (`Q_5 ~ 2^39.49`, `D_LWE = 2560`).
+**Message-window note (`Q_4` vs `Q_5` and deep-layer activation correlation):** Because `Q_need ~ 4 * Delta * |X W_int|` scales as `O(L^2)`, with `|X| <= 127` and 3-custodian ternary noise (`Var = 0.75`), `L = 16` requires `Q_need ~ 2^34.5 > Q_4 = 2^31.65`, so `L = 16` cleanly selects **5 planes (`Q_5 ~ 2^39.49`, `-17%` GPU planes, `1.85%` mean `rel_err` across all 64 layers)**. For `L = 1` (pure ternary), `K <= 6144` (`337 / 401 = 84%` of Bonsai-27B tensors) fits cleanly in **4 planes (`Q_4 ~ 2^31.65`, `D = 1216`, `-33%` GPU planes)**, while `K = 17408` (`blk.*.ffn_down`) automatically steps to **5 planes (`Q_5`, `D = 1472`)** via a correlated-activation `L_1` floor in `choose_params_3pc_bounds` (`0.16 * l1_m` on real weight norms, `0.105 * l1_m` worst-case) because trained deep-layer activations (observed on `blk.59.ffn_down.weight`) exceed `Q_4`'s `205,599` random-`X` Bernstein window.
 
 ## 5. Dark inference hook: compact mod-`Q` hints and verify-before-decrypt
 
 `libdark-pouw-hook` intercepts every routed `PTQ1_0` projection (all 64 layers' attention/SSM/FFN linears plus `output.weight`, `401` tensors total; `blk.64` MTP draft layer is `Q4_0` and runs stock) and executes:
 
 1. **Row quantization:** Per-row symmetric `int8` quantization of `X` (`T x K`).
-2. **Single-pass mod-`Q` Compact-MLWE encryption:** Under three custodian ternary secrets `S_p in {-1, 0, 1}^{d x K}` (`d = min_secure_d_lwe(n_planes) = 2560`, key cap `2^16` rows), `cmlwe_prepare_encrypt` / `cmlwe_encrypt` computes `(A S_p) mod Q` **once** (`3 T d K` integer MACs via 16-bit limbs of `A` and SIMD `gemm_i8_tn`, not `3 n_planes T d K`), forms `B_q = sum_p (A S_p + Delta m_p + E_p) mod Q`, and reduces `B_q % p_t` per plane. `(A, A S_p mod Q, -(A U_p) mod Q)` can also be precomputed offline before `X` arrives (`cmlwe_prepare_encrypt`, `cmlwe_prepare_decrypt`, `cmlwe_encrypt_prepared`).
-3. **Offline mod-`Q` custodian hints `U_p = S_p W` (eliminating `K x N` custodian scans and Garner loops):**
-   - By CRT linearity, `CRT_t((A S_p mod p_t) W mod p_t) == A (S_p W) = A U_p (mod Q)` identically, with `|(U_p)_{q,c}| <= 127 * K <= 2.21 * 10^6` (`int32_t`, and `< 32768` on `> 99.9%` of entries since `sigma <= 127 * sqrt(2 K / 3) ~ 13,680`).
-   - `cmlwe_hints::pack_i16()` losslessly packs `U_p` as `int16_t` (`N x d`) plus a sparse `(idx, int32_t)` outlier table (`15 KB/column` across all 3 custodians, halving memory and DRAM bandwidth). Under `DPW_HINT_MB=16384` (default), priority caching guarantees 100% of `K > d_LWE` (`ffn_down`, `ssm_out`) and `output.weight` (`248,320` cols) hit `u16` hints (`118` tensors = `16.38 GiB`, keeping single-process 3-custodian + model RSS ~26 GiB).
-   - For any weight outside `DPW_HINT_MB`, `uncached_neg_au_mod_q` computes `-(A S_p mod Q) W mod Q` in **one** 7-bit limb × L2-tiled `PTQ1_0` SIMD pass — **zero `tern_weight_decode_all` CPU decodes and zero 7-plane Garner partial loops**.
-4. **Cached commitment, fused mining, and GPU denoise:** `job::commit_cached(we.w_reg_tree)` hashes only the `M = ceil(T / 16) * 16` active `B` strips and splices in the prebuilt weight subtree roots (`~3.3 ms/call` vs `41–84 ms`). All 6 planes are mined on the GPU (overlapped with CPU noise prep on Vulkan) and denoised on the GPU.
+2. **Single-pass mod-`Q` Compact-MLWE encryption (`populate_g = false`):** Computes `(A S_p) mod Q` once (`3 T d K` integer MACs via 16-bit limbs of `A` and SIMD `gemm_i8_tn`), forms `B_q = sum_p (A S_p + Delta m_p + E_p) mod Q`, and reduces `B_q % p_t` per plane without materializing unused `G` blocks.
+3. **Offline mod-`Q` compact `int16` custodian hints `U_p = S_p W`:**
+   - Losslessly packs `U_p` as `int16_t` (`N x d`) plus sparse `(idx, int32_t)` outliers, read via 8x-fused DRAM kernel `dot_i16_2limb_batch` (loading each `u16` hint row once across both 24-bit limbs and up to 4 tokens, zero `__divti3`).
+   - Across all `401 / 401` routed `Ternary-Bonsai-2.5-27B` tensors (`4,147,712` output columns total), compact `int16` hints require:
+     - `standard_128` (`D = 2560`, 6 planes): `19.78 GiB/custodian` (`59.3 GiB` across 3 in-process custodians; default `DPW_HINT_MB=16384` caches `118 / 401` priority weights = `100%` of `ffn_down`, `ssm_out`, and `output.weight`).
+     - `everyday_80` `L = 127` (`D = 1792`, 6 planes): `13.84 GiB/custodian` (`41.5 GiB` all-3).
+     - `everyday_80` `L = 16` (`D = 1472`, 5 planes): **`11.37 GiB/custodian`** (`34.1 GiB` all-3 -> **100% `401 / 401` weights cached** with `DPW_HINT_MB=36000`).
+     - `everyday_80` `L = 1` (`D = 1216`, 4 planes): **`9.89 GiB/custodian`** (`29.7 GiB` all-3 -> **100% `401 / 401` weights cached** with `DPW_HINT_MB=32000`).
+4. **Cached commitment, overlapped batched mining, and GPU whole denoise:** `job::commit_cached(we.w_reg_tree)` takes `0.8-1.3 ms/call` on i9-12900 and `1.8-2.7 ms/call` on M2 Max; all planes are mined and denoised in two overlapped GPU batches.
 5. **Pre-decrypt verification (hard-aborting before custodian decryption on any failure):**
-   - **Registered tile proof (`DPW_VERIFY_TILES=1`, default `1`, every call):** Generates `prove_tile` + `open_weight_block` for the call's best ticket and runs `verify_tile_registered`, checking Merkle paths against `h.root` and `we.w_reg.root` plus `block_admissible` (`~4.7–5.4 ms/call`).
-   - **Public ciphertext-domain settlement (`DPW_SETTLE=1`, default `1`):** Before any custodian touches the miner output, `lift_ciphertext_quotient` recovers the exact integer CRT quotient `Z_wrap` (`B_c W = Y_c + Q Z_wrap`) via a rounded 7-bit high-limb `int8` GEMM, and `settle_ciphertext_gemm` verifies `B_c W = Y_c + Q Z_wrap` in `O(K N)` modulo `p61 = 2^61 - 2^54 + 1` and `M61 = 2^61 - 1` (3 Freivalds probes per prime) with `v2` Fiat–Shamir binding `(h.root, a_digest, w_digest)`. Only the resulting `settled_ct` token is accepted by `cmlwe_decrypt_3pc_settled` / `cmlwe_decrypt_settled`.
-6. **Custodian mod-`Q` partial decryption and 3PC rounding:** Each custodian computes `u_p = -(A U_p) mod Q` in one 24-bit/21-bit limb SIMD pass (`hint_partial_mod_q_party`), custodian `0` adds `Y_c + offset`, and `joint_round` produces additive `F_p61` shares of `Z = X W_int`, rescaled to `y = s_x * s_w * Z`.
+   - **Registered tile proof (`DPW_VERIFY_TILES=1`, default `1`, every call):** `1.02-1.30 ms/call` (down from `5.09 ms/call`).
+   - **Public ciphertext-domain settlement (`DPW_SETTLE=1`, default `1`):** GPU `dpw_lift` + GPU `dpw_settle_probe` + `__divti3`-free `settle_ciphertext_gemm`, taking `14.14 ms/call` (`standard_128`, 3 probes `p61 x M61`) and `9.01-9.53 ms/call` (`everyday_80`, 2 probes `p61` alone).
+6. **Custodian mod-`Q` partial decryption and `__divti3`-free 3PC rounding:** `hint_partial_mod_q_party` + `joint_round::round_entry`.
 
-Environment knobs: `DPW_LAYERS`, `DPW_HEAD`, `DPW_L`, `DPW_D_LWE`, `DPW_VERIFY_TILES` (default `1`), `DPW_SETTLE` (default `1`), `DPW_HINT_MB` (default `16384`), `DPW_CHECK`, `DPW_GPU`, `DPW_STATS`, `DPW_SEED`, `DPW_PAD`, `DPW_COMBINE`, `DPW_DENOISE`, `DPW_CACHE_W8`, `DPW_VK_DEVICE`.
+Environment knobs: `DPW_SECURITY` (`128` default, or `80` opt-in), `DPW_LAYERS`, `DPW_HEAD`, `DPW_L`, `DPW_D_LWE`, `DPW_VERIFY_TILES` (default `1`), `DPW_SETTLE` (default `1`), `DPW_HINT_MB` (default `16384`), `DPW_CHECK`, `DPW_GPU`, `DPW_STATS`, `DPW_SEED`, `DPW_PAD`, `DPW_COMBINE`, `DPW_DENOISE`, `DPW_CACHE_W8`, `DPW_VK_DEVICE`.
 
 ## 6. What each party learns
 
@@ -81,119 +83,135 @@ Environment knobs: `DPW_LAYERS`, `DPW_HEAD`, `DPW_L`, `DPW_D_LWE`, `DPW_VERIFY_T
 
 ## 7. Security and structural block admissibility
 
-### 7.1 Dual classical + quantum `>= 128`-bit Core-SVP table
+### 7.1 Dual classical + quantum Core-SVP tables (`standard_128` vs `everyday_80`)
 
-`min_secure_d_lwe(n_planes)` enforces **at least 128-bit both classical and quantum Core-SVP** against one corrupt custodian (`sigma_s = sqrt(2/3)`, `sigma_e = sqrt(1/2)`, minimum over primal uSVP, dual, and the probability-ordered dual hybrid of ePrint 2026/2117 at `m <= 2^16` rows per key, from `spikes/compact_mlwe_lwe_estimate.py --planes`):
+Both tables are verified with `spikes/compact_mlwe_lwe_estimate.py` against one corrupt custodian (`sigma_s = sqrt(2/3)`, `sigma_e = sqrt(1/2)`, `m <= 2^16` rows per key, minimum over primal uSVP, dual, and ePrint 2026/2117 probability-ordered dual hybrid). Every `everyday_80` entry is tight to the 64-dim grid (`d - 64` drops `< 80` quantum bits):
 
-| Planes | `log2 Q` | `D_LWE` | Classical bits | Quantum bits | Notes |
-|---:|---:|---:|---:|---:|---|
-| `<= 4` | `<= 31.6` | `2560` | `>= 243.9` | `>= 218.0` | clears 128b classical & quantum |
-| `5` | `39.5` | `2560` | `187.6` | `168.6` | `D = 2048` gave `125.9` quantum (`< 128`), so bumped to `2560` |
-| `6` | `47.3` | `2560` | `149.5` | `134.8` | default for all Bonsai-27B shapes at `L = 127` |
-| `7` | `55.1` | `3072` | `157.0` | `141.6` | |
-| `8` | `62.8` | `3584` | `162.9` | `147.0` | |
-| `9` | `70.5` | `4096` | `167.9` | `151.6` | |
+| Planes | `log2 Q` | `standard_128` `D` | `128b` cl / qu | `everyday_80` `D` | `80b` cl / qu (`beta`) | `80b` Arora-Ge |
+|---:|---:|---:|---:|---:|---:|---:|
+| `1` | `7.97` | `2560` | `>= 243.9 / 218.0` | `512` | `145.1 / 128.0` (`524`) | `2^38.1` |
+| `2` | `15.88` | `2560` | `>= 243.9 / 218.0` | `640` | `92.7 / 83.2` (`326`) | `2^39.7` |
+| `3` | `23.79` | `2560` | `>= 243.9 / 218.0` | `960` | `96.4 / 86.7` (`336`) | `2^42.7` |
+| `4` | `31.65` | `2560` | `>= 243.9 / 218.0` | **`1216`** | **`91.7 / 82.8`** (`318`) | `2^44.4` |
+| `5` | `39.49` | `2560` | `187.6 / 168.6` | **`1472`** | **`88.8 / 80.2`** (`307`) | `2^45.7` |
+| `6` | `47.32` | `2560` | `149.5 / 134.8` | **`1792`** | **`91.7 / 82.8`** (`316`) | `2^47.1` |
+| `7` | `55.12` | `3072` | `157.0 / 141.6` | `2048` | `89.4 / 81.1` (`309`) | `2^48.1` |
+| `8` | `62.84` | `3584` | `162.9 / 147.0` | `2368` | `91.7 / 83.1` (`316`) | `2^49.1` |
+| `9` | `70.47` | `4096` | `167.9 / 151.6` | `2624` | `90.5 / 81.9` (`311`) | `2^49.9` |
 
-`cmlwe_keygen` and `libdark-pouw-hook` refuse any `(D_LWE, n_planes)` pair below this table.
+`cmlwe_keygen` and `libdark-pouw-hook` refuse any `(D_LWE, n_planes)` pair below the active security profile's table. `DPW_SECURITY=128` remains the default; `DPW_SECURITY=80` is explicit opt-in and logged in both stderr banners and `DPW_STATS` JSON.
 
 ### 7.2 Multi-scale structural admissibility (`block_admissible`)
 
-Full-block rank `>= 127` alone rejects zero and low-rank blocks (defeating the `A = B = 0` stacked-`H` cheater), but structured full-rank matrices (`diagonal`, `permutation`, `banded`, `I + u v^T`, Walsh–Hadamard `H_128`, or Kronecker products `B_64 x H_2`, `B_32 x H_4`) pass `rank >= 127` while costing `O(r)` or `O(r log r)` to multiply. `block_admissible` (`verify_tile_registered` and `verify_tile_ptq1`, zero extra VRAM or proof bytes) checks three invariants over `GF(p_t)` on the opened `128 x 128` winning block:
+Full-block rank `>= 127` alone rejects zero and low-rank blocks, while `block_admissible` (`verify_tile_registered` and `verify_tile_ptq1`, zero extra VRAM or proof bytes) checks three invariants over `GF(p_t)` on the opened `128 x 128` winning block using AVX2/NEON upper-triangular SIMD row elimination (`rank_rect_mod_p`):
 
 1. **Full-block rank:** `rank_mod_p(W_{l,j}) >= 127`.
-2. **All 12 off-diagonal `32 x 32` sub-blocks:** Every `(bi != bj)` quadrant has `rank_mod_p >= 24` (rejecting diagonal, banded, block-diagonal, permutation, and `I + u v^T` matrices, whose off-diagonal quadrants have rank `<= 1` or sparse support).
-3. **Multi-scale Van Loan–Pitsianis Kronecker rank:** Across every nontrivial power-of-two splitting `d_1 in {2, 4, 8, 16, 32, 64}` (`d_2 = 128 / d_1`), a deterministic `16 x 16` projection of the Kronecker rearrangement `R(W_{l,j})` has `rank_rect_mod_p >= 12` (whereas any `A_{d_1} x B_{d_2}` — including `H_128`, `B_64 x H_2`, and `B_32 x H_4` — has rearrangement rank `1`).
+2. **All 12 off-diagonal `32 x 32` sub-blocks:** Every `(bi != bj)` quadrant has `rank_mod_p >= 24`.
+3. **Multi-scale Van Loan-Pitsianis Kronecker rank:** Across every nontrivial power-of-two splitting `d_1 in {2, 4, 8, 16, 32, 64}` (`d_2 = 128 / d_1`), a deterministic `16 x 16` projection of `R(W_{l,j})` has `rank_rect_mod_p >= 12`.
 
-Across real Hadamard-rotated `Ternary-Bonsai-2.5-27B` layers (`blk.0.{ffn_gate,ffn_down,attn_qkv}` and `output.weight`), `100%` of blocks pass with wide margin (`min_128 = 128`, `min_offdiag32 = 31..32` vs threshold `24`, `min_kron16 = 16` vs threshold `12`), while `llama-dark-pouw-test` `#tooth` cases verify rejection of `zero`, `diag`, `banded`, `I + u v^T`, `permutation`, `H_128`, `B_64 x H_2`, and `B_32 x H_4`.
+Across real Hadamard-rotated `Ternary-Bonsai-2.5-27B` layers, `100%` of blocks pass (`min_128 = 128`, `min_offdiag32 = 31..32`, `min_kron16 = 16`), while `llama-dark-pouw-test` `#tooth` cases verify rejection of `zero`, `diag`, `banded`, `I + u v^T`, `permutation`, `H_128`, `B_64 x H_2`, and `B_32 x H_4`.
 
-## 8. Apple M2 Max Metal GPU & AArch64 `sdot` Results
+## 8. Apple M2 Max Metal GPU & AArch64 NEON Results
 
-Machine: Apple M2 Max (12 CPU cores, 38-core GPU, Metal), `Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf`, `L = 127` (**6 planes**, `Q_6 = 175,107,974,924,611`, `D_LWE = 2560`), `--pad 16`. Every row below passed `gpu_bit_exact_vs_cpu`, `gpu_wonly_matches_cpu`, `gpu_denoise_matches_cpu`, and `proof_verifies` (`100% MATCH`).
+Machine: Apple M2 Max (12 CPU cores, 38-core GPU, 96 GiB unified RAM, Metal), `Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf`, `--pad 16`. Every row passed `gpu_denoise_matches_cpu`, `gpu_wonly_matches_cpu`, and `proof_verifies` (`100% MATCH`).
 
-### 8.1 Kernel benchmark, real `blk.0` weights, one plane (`llama-dark-pouw-bench --pad 16`)
+### 8.1 Kernel benchmark, one plane (`llama-dark-pouw-bench --pad 16`, Metal)
 
-| Tensor (`K x N`) | `T` | `M_pad` | Metal GPU mine | Metal no-hash | Metal GPU denoise | CPU `sdot` mine (12t) | Stock `ggml` Metal |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| `ffn_gate` (`5120 x 17408`) | `1` | `16` | `30.18 ms` | `23.93 ms` | `23.95 ms` | `16.00 ms` | `0.32 ms` |
-| | `4` | `16` | `30.29 ms` | `24.13 ms` | `24.12 ms` | `11.53 ms` | `1.17 ms` |
-| | `16` | `16` | `38.43 ms` | `28.38 ms` | `25.47 ms` | `15.64 ms` | `2.91 ms` |
-| | `64` | `64` | `60.62 ms` | `49.60 ms` | `44.91 ms` | `32.72 ms` | `2.93 ms` |
-| | `512` | `512` | `271.72 ms` | `251.34 ms` | `248.24 ms` | `285.29 ms` | `14.69 ms` |
-| | `2048` | `2048` | `1069.99 ms` | `1033.66 ms` | `974.82 ms` | `1140.33 ms` | `79.15 ms` |
-| `ffn_down` (`17408 x 5120`) | `1` | `16` | `64.27 ms` | `43.72 ms` | `40.24 ms` | `12.10 ms` | `0.62 ms` |
-| | `4` | `16` | `50.69 ms` | `40.51 ms` | `40.79 ms` | `20.48 ms` | `1.22 ms` |
-| | `16` | `16` | `64.39 ms` | `43.10 ms` | `40.27 ms` | `11.45 ms` | `4.23 ms` |
-| | `64` | `64` | `95.18 ms` | `72.89 ms` | `74.69 ms` | `31.10 ms` | `5.92 ms` |
-| | `512` | `512` | `276.75 ms` | `258.17 ms` | `262.28 ms` | `233.78 ms` | `14.64 ms` |
-| | `2048` | `2048` | `1089.21 ms` | `1030.34 ms` | `951.52 ms` | `1061.26 ms` | `89.58 ms` |
+| Tensor (`K x N`) | `T` | `M_pad` | `commit_cached` | `prep`/plane | Metal GPU mine | Metal no-hash | Metal GPU denoise | Metal TOPS | Stock `ggml` Metal |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `5120 x 17408` (`L=127`, 6pl) | `1` | `16` | `2.15 ms` | `2.41 ms` | `32.41 ms` | `24.02 ms` | `23.88 ms` | `0.18` | `0.79 ms` |
+| | `4` | `16` | `2.04 ms` | `1.60 ms` | `30.40 ms` | `24.05 ms` | `23.84 ms` | `0.19` | `0.51 ms` |
+| | `16` | `16` | `2.38 ms` | `1.60 ms` | `30.88 ms` | `24.19 ms` | `23.95 ms` | `0.18` | `1.59 ms` |
+| | `64` | `64` | `2.44 ms` | `1.42 ms` | **`50.74 ms`** | `44.21 ms` | `44.40 ms` | `0.45` | `2.25 ms` |
+| | `512` | `512` | `3.76 ms` | `3.01 ms` | **`217.99 ms`** | `194.88 ms` | `197.69 ms` | **`0.84`** | `11.19 ms` |
+| `17408 x 5120` (`L=127`, 6pl) | `1` | `16` | `2.10 ms` | `4.09 ms` | **`51.11 ms`** | `40.04 ms` | `40.07 ms` | `0.11` | `0.27 ms` |
+| | `4` | `16` | `2.53 ms` | `3.72 ms` | **`51.08 ms`** | `40.22 ms` | `39.81 ms` | `0.11` | `0.55 ms` |
+| | `16` | `16` | `2.66 ms` | `4.14 ms` | **`51.07 ms`** | `39.93 ms` | `40.27 ms` | `0.11` | `1.96 ms` |
+| | `64` | `64` | `3.05 ms` | `4.11 ms` | **`83.96 ms`** | `72.89 ms` | `73.44 ms` | `0.27` | `2.53 ms` |
+| | `512` | `512` | `7.69 ms` | `9.82 ms` | **`246.79 ms`** | `216.52 ms` | `217.24 ms` | **`0.74`** | `11.95 ms` |
 
-- Because `dark-pouw.metal` accumulates in `fp16 -> fp32` `simdgroup_float8x8` rather than `int8` dot4, M2 Max Metal reaches `0.67–0.68` effective int-MAC TOPS at `T >= 512` (`3.5–8.1%` Keccak hash overhead), overtaking 12-thread CPU `sdot` at `T >= 512` on `ffn_gate`.
-- Cached weight commitments (`job::commit_cached`) take `4.9–7.2 ms` at `T = 1..16` (down from `26.8–34.2 ms` uncached). Proof size is `5,516 B` at `M = 16..64` and `5,580 B` at `M >= 512`.
+- Compared to the prior baseline (`0a2adde6e`), Metal `T = 64` drops `60.62 -> 50.74 ms` (`ffn_gate`) and `95.18 -> 83.96 ms` (`ffn_down`), `T = 512` drops `271.72 -> 217.99 ms` (`0.67 -> 0.84 TOPS`), and `commit_cached` drops `4.9-7.2 ms -> 1.84-2.66 ms` (`2.5x-3x` faster via zero-copy `build_split` + NEON `keccak_p12_x2`).
+- Switching to `everyday_80` drops plane count from `6` to `5` (`L = 16`, `-17%` total Metal GPU time) or `4` (`L = 1`, `-33%` total Metal GPU time), with identical per-plane kernel latency.
 
-## 9. Mesa RADV (RX 6750 XT + i9-12900) 6-Plane Kernel & Full-Model Results
+### 8.2 Live Metal Layer-0 & 64-Layer `Standard128` vs `Everyday80` Verification (`DPW_VERIFY_TILES=1 DPW_SETTLE=1`)
 
-Machine: Intel Core i9-12900 (16 threads on P-cores, AVX-VNNI `vpdpbusd`), AMD Radeon RX 6750 XT (`RADV NAVI22`, Mesa RADV `Vulkan 1.3.289`, `VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.x86_64.json`), `Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf`.
+All four Metal GPU paths (`batch miner`, `batch denoise`, `dpw_lift`, `dpw_settle_probe`) matched the CPU reference bit for bit on real `Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf`. Layer-0 (`DPW_LAYERS=0`, `T = 4` MTP, `DPW_CHECK=1`, `36` calls):
+
+| Profile | Planes / `D_LWE` | `T = 4` total/call | GPU mine+den | Settle (`tile`) | Custodian decrypt | Mean / max `rel_err` |
+|---|---:|---:|---:|---:|---:|---:|
+| `standard_128` (`L = 127`) | `6` / `2560` | `478.82 ms` | `331.73 ms` | `21.66 ms` (`1.21`) | `21.33 ms` | `0.814%` / `2.801%` |
+| `everyday_80` (`L = 16`) | `5` / `1472` | **`323.96 ms`** (`-32.3%`) | `260.21 ms` | `13.48 ms` (`1.09`) | `11.92 ms` | `2.029%` / `5.983%` |
+| `everyday_80` (`L = 1`) | `4` / `1216` | **`269.37 ms`** (`-43.7%`) | `210.78 ms` | `13.70 ms` (`1.27`) | `10.97 ms` | `6.860%` / `23.383%` |
+
+Full 64-layer `Ternary-Bonsai-2.5-27B` MTP verification on Apple M2 Max Metal (`everyday_80`, `L = 16`, 5 planes, `D_LWE = 1472`, `DPW_HINT_MB=36000` caching **all `401 / 401` weights (`100%`)** in `34.94 GiB` across 3 in-process custodians = `11.65 GiB/custodian`, `DPW_VERIFY_TILES=1 DPW_SETTLE=1`):
+
+- **Exactness & quality:** `2,416 / 2,416` routed matmuls verified (`0` tile failures, `0` pre-decrypt 2-probe `P61` settlement failures), **`1.848%` mean / `2.511%` max `rel_err`** against `f32` `PTQ1_0`, and exact greedy Python generation (`def fibonacci(n):`, `10` tokens decoded in `627.64 s` at `54.55%` MTP accept).
+- **`T = 4` Metal per-call breakdown (`1,203` calls, 100% cached hints):** `quant 0.08 ms`, `encrypt 12.95 ms`, `commit 5.25 ms`, `prep 18.99 ms`, `mine 266.35 ms`, `denoise 0.27 ms`, `custodian_decrypt 24.94 ms`, `crt_round 4.85 ms`, `settle 16.96 ms`, **total `351.51 ms/call`**.
+- **Deep-layer `L = 1` regression test (`blk.59`, `DPW_LAYERS=59 DPW_SECURITY=80 DPW_L=1`):** After adding the correlated-activation `L_1` floor so `K = 17408` `ffn_down` steps from `Q_4` to `Q_5`, `blk.59` passes `42 / 42` calls (`0` failures, exact `def fibonacci(n):`).
+
+## 9. Mesa RADV (RX 6750 XT + i9-12900) Kernel & Full-Model Results
+
+Machine: Intel Core i9-12900 (16 threads pinned to P-cores `taskset -c 0-15`, AVX-VNNI `vpdpbusd`), AMD Radeon RX 6750 XT (`RADV NAVI22`, Mesa RADV `Vulkan 1.3.289`, `VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.x86_64.json`), `Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf`.
 
 ### 9.1 Kernel benchmark, real `blk.0` weights, one plane (`llama-dark-pouw-bench --pad 16`, Mesa RADV)
 
-Host load average during run: `14.7–19.8` (shared CPU load affects only host columns; RADV GPU timestamps are isolated). `100%` of shapes and batch sizes matched `mine_plane_cpu` bit for bit:
+`100%` of shapes and batch sizes matched `mine_plane_cpu`, GPU `(A'-A) W`, GPU whole correction, and `verify_tile_registered` (`MATCH`):
 
-| Tensor (`K x N`) | `T` | `M_pad` | RADV GPU mine | RADV no-hash | RADV GPU denoise | RADV TOPS | Stock `ggml` RADV |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| `ffn_gate` (`5120 x 17408`) | `1` | `16` | `6.05 ms` | `1.19 ms` | `5.74 ms` | `0.94` | `0.36 ms` |
-| | `4` | `16` | `6.31 ms` | `1.26 ms` | `1.64 ms` | `0.90` | `1.01 ms` |
-| | `16` | `16` | `6.64 ms` | `1.37 ms` | `1.44 ms` | `0.86` | `3.01 ms` |
-| | `64` | `64` | `5.50 ms` | `1.75 ms` | `2.27 ms` | `4.15` | `2.72 ms` |
-| | `512` | `512` | `20.61 ms` | `8.28 ms` | `13.20 ms` | `8.86` | `13.47 ms` |
-| | `2048` | `2048` | **`78.58 ms`** | `32.40 ms` | `32.87 ms` | **`9.29`** | `66.59 ms` |
-| `ffn_down` (`17408 x 5120`) | `1` | `16` | `8.00 ms` | `1.32 ms` | `1.84 ms` | `0.71` | `0.36 ms` |
-| | `4` | `16` | `7.94 ms` | `1.32 ms` | `2.11 ms` | `0.72` | `0.73 ms` |
-| | `16` | `16` | `7.91 ms` | `1.32 ms` | `1.71 ms` | `0.72` | `2.99 ms` |
-| | `64` | `64` | `7.40 ms` | `2.40 ms` | `3.04 ms` | `3.08` | `3.24 ms` |
-| | `512` | `512` | `24.32 ms` | `11.56 ms` | `9.22 ms` | `7.51` | `13.60 ms` |
-| | `2048` | `2048` | **`82.34 ms`** | `35.48 ms` | `35.46 ms` | **`8.87`** | `78.63 ms` |
+| Tensor (`K x N`) | `T` | `M_pad` | `commit_cached` | RADV GPU mine (old -> new) | RADV no-hash | RADV GPU whole denoise | RADV TOPS | Stock `ggml` RADV |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `ffn_gate` (`5120 x 17408`) | `1` | `16` | `1.2 ms` | `6.05 ->` **`3.56 ms`** (`1.70x`) | `1.23 ms` | `1.47 ms` | `1.60` | `0.35 ms` |
+| | `4` | `16` | `1.3 ms` | `6.31 ->` **`3.56 ms`** (`1.77x`) | `1.26 ms` | `1.55 ms` | `1.60` | `0.74 ms` |
+| | `16` | `16` | `0.8 ms` | `6.64 ->` **`3.59 ms`** (`1.85x`) | `1.25 ms` | `1.41 ms` | `1.59` | `3.12 ms` |
+| | `64` | `64` | `0.9 ms` | `5.50 ->` **`4.14 ms`** (`1.33x`) | `1.99 ms` | `2.23 ms` | `5.51` | `2.82 ms` |
+| | `512` | `512` | `2.2 ms` | `20.61 ->` **`15.65 ms`** (`1.32x`) | `8.28 ms` | `8.34 ms` | `11.66` | `13.52 ms` |
+| | `2048` | `2048` | `5.6 ms` | `78.58 ->` **`61.87 ms`** (`1.27x`) | `33.71 ms` | `33.24 ms` | **`11.80`** | `66.26 ms` |
+| `ffn_down` (`17408 x 5120`) | `1` | `16` | `0.9 ms` | `8.00 ->` **`3.91 ms`** (`2.05x`) | `1.48 ms` | `1.86 ms` | `1.46` | `0.37 ms` |
+| | `4` | `16` | `3.4 ms` | `7.94 ->` **`3.97 ms`** (`2.00x`) | `1.46 ms` | `1.95 ms` | `1.44` | `0.64 ms` |
+| | `16` | `16` | `0.8 ms` | `7.91 ->` **`3.91 ms`** (`2.02x`) | `1.47 ms` | `1.71 ms` | `1.46` | `2.85 ms` |
+| | `64` | `64` | `1.2 ms` | `7.40 ->` **`4.78 ms`** (`1.55x`) | `2.36 ms` | `2.93 ms` | `4.77` | `3.21 ms` |
+| | `512` | `512` | `4.9 ms` | `24.32 ->` **`16.76 ms`** (`1.45x`) | `8.94 ms` | `8.95 ms` | `10.89` | `13.63 ms` |
+| | `2048` | `2048` | `17.3 ms` | `82.34 ->` **`62.80 ms`** (`1.31x`) | `38.91 ms` | `36.43 ms` | **`11.63`** | `78.26 ms` |
 
-- At `T = 2048`, one mined plane on Mesa RADV (fused `PTQ1_0` decode + depth-256 `int8` `dot4` + `mod p` + 5.57M TurboSHAKE256 ticket hashes) runs within **`1.18x`** (`ffn_gate`, `78.58 ms` vs `66.59 ms`) and **`1.05x`** (`ffn_down`, `82.34 ms` vs `78.63 ms`) of stock `ggml` Vulkan `PTQ1_0` GEMM!
+- At `T = 2048`, one mined plane on Mesa RADV (fused `PTQ1_0` decode + depth-256 `int8` `dot4` + `mod p` + 5.57M TurboSHAKE256 ticket hashes) runs **faster than stock `ggml` Vulkan `PTQ1_0` GEMM** (`61.87 ms` vs `66.26 ms` on `ffn_gate`; `62.80 ms` vs `78.26 ms` on `ffn_down`), sustaining **`11.63-11.80 TOPS`**.
 
-### 9.2 Custodian decryption microbenchmark (`llama-dark-pouw-test-cmlwe`, i9-12900 AVX-VNNI)
+### 9.2 Controlled Layer-0 `Standard128` vs `Everyday80` Comparison (RX 6750 XT, load `0.76`)
 
-Isolated 3-custodian phase-share time at `K = 17408, T = 3, N = 256, D_LWE = 2560` (6 planes):
+Isolated Layer-0 (`DPW_LAYERS=0`, `DPW_VERIFY_TILES=1 DPW_SETTLE=1`, `T = 4` MTP, P-core pinned `taskset -c 0-15`, all 4 GPU paths live-checked bit-exact vs CPU):
 
-| Path | Custodian partial time | Notes |
-|---|---:|---|
-| 1-pass `(A S_p mod Q)` limb × L2-tiled `PTQ1_0` (`uncached`) | `6.98 ms` | zero `tern_weight_decode_all`, zero Garner partial loop |
-| Cached `int32` hints `U_p = S_p W` | `0.53 ms` | `13.2x` faster than uncached |
-| Compact lossless `int16 + sparse int32` hints `U_p` | **`0.34 ms`** | **`20.5x`** faster, `50%` RAM & DRAM read bandwidth |
-| Offline prepared `-(A U_p) mod Q` (`cmlwe_prepare_decrypt`) | **`0.001 ms`** | input-independent precomputation before `X` arrives |
+| Profile | Planes / `D_LWE` | Encrypt | Commit | Prep | GPU mine | Denoise | Settle (`tile`) | Custodian dec | Round | **`T = 4` total/call** |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `standard_128` (`L = 127`) | `6` / `2560` | `14.30` | `1.08` | `13.20` | `18.18` | `2.57` | `13.83` (`1.02`) | `8.45` | `4.93` | **`77.13 ms`** |
+| `everyday_80` (`L = 16`) | `5` / `1472` | `12.17` | `1.01` | `11.20` | `17.21` | `1.88` | **`9.01`** (`1.03`) | **`5.28`** | `5.46` | **`63.82 ms`** (`-17.3%`) |
+| `everyday_80` (`L = 1`) | `4` / `1216` | `10.94` | `0.81` | `9.16` | `15.45` | `1.60` | **`9.53`** (`1.03`) | **`5.32`** | `5.78` | **`59.12 ms`** (`-23.4%`) |
 
-On full `output.weight` (`K = 5120, N = 248,320`, `T = 1`), compact `int16` hints cut 3-custodian partial decryption from `> 3,500 ms` (7-plane `K x N` + Garner) to **`70.4 ms/call`**.
+Under `DPW_SETTLE=64` (load `6.07`), `standard_128` settlement drops from `18.43 ms/call` (`DPW_SETTLE=1`) to `1.64 ms/call`, cutting total Layer-0 `T = 4` latency from `89.79 ms/call` to `81.49 ms/call`.
 
 ### 9.3 End-to-end `Ternary-Bonsai-2.5-27B` (all 64 layers + `output.weight` dark, Mesa RADV)
 
-Coding prompt (`Write a Python function that returns the n-th Fibonacci number using iteration.`, 14 prompt tokens, greedy `temp = 0`, `n_draft = 3` for MTP). Dark runs use `-ngl 0 -t 16 -c 512`, `DPW_COMBINE=3pc`, `L = 127` (**6 planes**, `D_LWE = 2560` = `149.5` classical / `134.8` quantum bits), `DPW_PAD=16`, `DPW_HINT_MB=16384` (`118 / 401` weights = `100%` of `ffn_down`, `ssm_out`, and `output.weight` cached in compact `u16` hints). Shared 24-thread host load average during runs: `11.7–16.1`.
+Coding prompt (`Write a Python function that returns the n-th Fibonacci number using iteration.`, greedy `temp = 0`, `n_draft = 3` for MTP). Dark runs use `-ngl 0 -t 16 -c 512`, `DPW_COMBINE=3pc`, `DPW_PAD=16`, `DPW_HINT_MB=16384` (`118 / 401` priority weights cached in compact `u16` hints).
 
 | Configuration | Per token | `tok/s` | MTP accept | Tile proofs verified | Pre-decrypt `v2` settlements |
 |---|---:|---:|---:|---:|---:|
-| **Stock Mesa RADV (`-ngl 99`), plain decode** | **`26.28 ms`** | **`38.05`** | — | — | — |
-| **Stock Mesa RADV (`-ngl 99`), MTP (`n_draft = 3`)** | **`21.54 ms`** | **`46.44`** | `81.8%` | — | — |
-| **Dark + MTP (`DPW_VERIFY_TILES=1 DPW_SETTLE=64`)** | **`15.29 s`** | **`0.065`** | `68.0%` | `4,435 / 4,435` (`0` fail) | `70 / 70` (`0` fail) |
-| **Dark + MTP (`DPW_VERIFY_TILES=1 DPW_SETTLE=1`)** | **`27.44 s`** | **`0.036`** | `68.0%` | `4,435 / 4,435` (`0` fail) | `4,435 / 4,435` (`0` fail) |
-| **Dark plain decode (`DPW_VERIFY_TILES=1 DPW_SETTLE=1`)** | **`59.98 s`** | **`0.017`** | — | `5,213 / 5,213` (`0` fail) | `5,213 / 5,213` (`0` fail) |
+| **Stock Mesa RADV (`-ngl 99`), plain decode** | `26.28 ms` | `38.05` | - | - | - |
+| **Stock Mesa RADV (`-ngl 99`), MTP (`n_draft = 3`)** | `21.54 ms` | `46.44` | `81.8%` | - | - |
+| **Dark + MTP (`standard_128`, `DPW_SETTLE=64`, prior baseline)** | `15.29 s` | `0.065` | `68.0%` | `4,435 / 4,435` (`0` fail) | `70 / 70` (`0` fail) |
+| **Dark + MTP (`standard_128`, `DPW_SETTLE=1`, prior baseline)** | `27.44 s` | `0.036` | `68.0%` | `4,435 / 4,435` (`0` fail) | `4,435 / 4,435` (`0` fail) |
+| **Dark + MTP (`standard_128`, `DPW_SETTLE=1`, tightened, load `2.98`)** | **`13.19 s`** | **`0.076`** | **`68.4%`** | **`3,627 / 3,627` (`0` fail)** | **`3,627 / 3,627` (`0` fail)** |
+| **Dark plain decode (`standard_128`, `DPW_SETTLE=1`, prior baseline)** | `59.98 s` | `0.017` | - | `5,213 / 5,213` (`0` fail) | `5,213 / 5,213` (`0` fail) |
 
-- **Output & accuracy:** Every dark run matched the CPU miner & CPU denoise on the live self-check, passed `100%` of registered winning-tile proofs and `100%` of pre-decrypt `v2` settlements before custodian decryption, achieved `0.80–0.81%` mean / `2.33–3.14%` max relative `L_2` error against `f32` `PTQ1_0` (`555–652` checked calls), and emitted the exact stock greedy token sequence (`def fibonacci(n):\n    """\n    Return the n-th Fibonacci number using iteration.\n    \n    The`).
-- **MTP speculative speedup under full pre-decrypt verification (`DPW_SETTLE=1`):** **`2.19x`** (`27.44 s/tok` vs `59.98 s/tok`). With `DPW_SETTLE=64` (100% registered tile-proof verification on every linear call + 1-in-64 pre-decrypt Freivalds settlement), Dark MTP reaches **`15.29 s/tok` (`0.065 tok/s`)** even under shared host CPU load (`11.7–12.4`), beating the earlier unverified 7-plane baseline (`15.7 s/tok`).
+- **2.08x end-to-end speedup at full 128-bit `DPW_SETTLE=1`:** Tightened full-model `standard_128` MTP (`DPW_SETTLE=1`, settling every single one of `3,627 / 3,627` matmuls before custodian decryption) dropped from `27.44 s/tok` (`0.036 tok/s`) to **`13.19 s/tok` (`0.076 tok/s`, 20 tokens in `263.704 s`)**, beating even the previous `DPW_SETTLE=64` run (`15.29 s/tok`), with `0.800%` mean / `1.209%` max relative `L_2` error and exact greedy output (`def fibonacci(n):`).
 
-Mean per-call breakdown across all 401 routed weights (ms):
+Mean per-call breakdown across all 401 routed weights at `T = 4` (`DPW_SETTLE=1`, ms):
 
-| Phase | `T = 1` (`DPW_SETTLE=1`, `4,419` calls) | `T = 4` (`DPW_SETTLE=1`, `3,208` calls) | `T = 4` (`DPW_SETTLE=64`, `3,208` calls) |
+| Phase | Prior `standard_128` (`0a2adde6e`) | Tightened `standard_128` (`2,406` calls) | Speedup |
 |---|---:|---:|---:|
-| Quantize (`int8`) | `0.03` | `0.12` | `0.12` |
-| Compact-MLWE encrypt (`3 T d K` once, `d = 2560`) | `12.30` | `19.16` | `19.08` |
-| Cached commitment (`commit_cached`) | `3.27` | `3.47` | `3.61` |
-| Plane noise prep (CPU, overlapped with RADV) | `22.89` | `25.59` | `24.95` |
-| RADV GPU mine (6 planes, host submit+wait) | `19.84` | `19.55` | `18.96` |
-| RADV GPU denoise (6 planes `W`-only) | `9.35` | `11.49` | `10.80` |
-| Pre-decrypt `verify_tile_registered` + `settle_ciphertext_gemm` | `75.43` (`5.42` tile) | `84.63` (`5.09` tile) | `5.85` (`4.67` tile) |
-| Custodian mod-`Q` decrypt (`U_p` + 1-pass `PTQ1_0`) | **`5.29`** | **`15.61`** | **`17.15`** |
-| 3PC rotating-dealer `joint_round` | **`1.04`** | **`4.34`** | **`4.97`** |
-| **Total per routed linear call** | **`151.13`** | **`184.53`** | **`105.58`** |
+| Quantize (`int8`) | `0.12` | `0.11` | `1.1x` |
+| Compact-MLWE encrypt (`d = 2560`, `populate_g = false`) | `19.16` | **`14.43`** | `1.33x` |
+| Cached commitment (`build_split` + AVX2 `keccak_p12_x4`) | `3.47` | **`1.18`** | **`2.94x`** |
+| Plane noise prep (CPU, 2-half overlapped with RADV) | `25.59` | **`13.71`** | **`1.87x`** |
+| RADV GPU mine (6 planes batched, branchless `ticket_full`) | `19.55` | **`18.32`** | `1.07x` |
+| RADV GPU denoise (6 planes full GPU correction) | `11.49` | **`2.15`** | **`5.34x`** |
+| Pre-decrypt `verify_tile_registered` + `settle_ciphertext_gemm` | `84.63` (`5.09` tile) | **`14.14`** (`1.30` tile) | **`5.99x`** (`3.92x` tile) |
+| Custodian mod-`Q` decrypt (`8x`-fused `u16` hints + 1-pass `PTQ1_0`) | `15.61` | `15.96` | `0.98x` |
+| 3PC rotating-dealer `joint_round` (`__divti3`-free) | `4.34` | `4.50` | `0.96x` |
+| **Total per routed linear call (`T = 4`)** | **`184.53`** | **`85.02`** | **`2.17x`** |

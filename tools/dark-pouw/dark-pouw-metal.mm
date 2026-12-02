@@ -29,10 +29,20 @@ struct gpu_args {
     uint64_t target;
 };
 
+struct gpu_lift_args {
+    uint32_t rows, K, N, kt, has_q, pad0, pad1, pad2;
+};
+
+struct gpu_settle_args {
+    uint32_t K, N, kt, nprobe, has_q, has_m61, chunk_rows, n_chunks;
+};
+
 struct gpu_ctx {
     id<MTLDevice> dev;
     id<MTLCommandQueue> queue;
     id<MTLComputePipelineState> pso;
+    id<MTLComputePipelineState> pso_lift;
+    id<MTLComputePipelineState> pso_settle;
     int nt = 0;
     std::string desc;
 };
@@ -44,7 +54,7 @@ struct gpu_weight {
     int64_t n = 0, k = 0;
 };
 
-static id<MTLComputePipelineState> build_pso(id<MTLDevice> dev, int nt, std::string & err) {
+static id<MTLComputePipelineState> build_pso(id<MTLDevice> dev, int nt, std::string & err, NSString * fn_name = @"dpw_mine") {
     NSError * e = nil;
     MTLCompileOptions * opt = [MTLCompileOptions new];
     opt.preprocessorMacros = @{@"DPW_NT" : @(nt)};
@@ -53,9 +63,9 @@ static id<MTLComputePipelineState> build_pso(id<MTLDevice> dev, int nt, std::str
         err = std::string("library: ") + [[e description] UTF8String];
         return nil;
     }
-    id<MTLFunction> fn = [lib newFunctionWithName:@"dpw_mine"];
+    id<MTLFunction> fn = [lib newFunctionWithName:fn_name];
     if (!fn) {
-        err = "no dpw_mine function";
+        err = std::string("no ") + [fn_name UTF8String] + " function";
         return nil;
     }
     id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&e];
@@ -63,7 +73,7 @@ static id<MTLComputePipelineState> build_pso(id<MTLDevice> dev, int nt, std::str
         err = std::string("pipeline: ") + [[e description] UTF8String];
         return nil;
     }
-    if ((int) pso.maxTotalThreadsPerThreadgroup < nt) {
+    if ([fn_name isEqualToString:@"dpw_mine"] && (int) pso.maxTotalThreadsPerThreadgroup < nt) {
         err = "pipeline allows only " + std::to_string((int) pso.maxTotalThreadsPerThreadgroup) + " threads per threadgroup";
         return nil;
     }
@@ -80,11 +90,11 @@ gpu_ctx * gpu_init(std::string & err) {
         gpu_ctx * ctx = new gpu_ctx();
         ctx->dev = dev;
         ctx->queue = [dev newCommandQueue];
-        std::string e512, e256;
-        ctx->pso = build_pso(dev, 512, e512);
+        std::string e512, e256, el, es;
+        ctx->pso = build_pso(dev, 512, e512, @"dpw_mine");
         ctx->nt = 512;
         if (!ctx->pso) {
-            ctx->pso = build_pso(dev, 256, e256);
+            ctx->pso = build_pso(dev, 256, e256, @"dpw_mine");
             ctx->nt = 256;
         }
         if (!ctx->pso) {
@@ -92,6 +102,8 @@ gpu_ctx * gpu_init(std::string & err) {
             delete ctx;
             return nullptr;
         }
+        ctx->pso_lift = build_pso(dev, 256, el, @"dpw_lift");
+        ctx->pso_settle = build_pso(dev, 256, es, @"dpw_settle_probe");
         ctx->desc = std::string([[dev name] UTF8String]) + ", dpw_mine " + std::to_string(ctx->nt) + " threads/threadgroup";
         return ctx;
     }
@@ -210,6 +222,212 @@ bool gpu_mine_plane(gpu_ctx * ctx, gpu_weight * gw, int64_t m, int64_t k, int64_
             }
         }
         run.wall_ms = now_ms() - t0;
+        return true;
+    }
+}
+
+bool gpu_mine_batch_begin(gpu_ctx *, gpu_weight *, int64_t, int64_t, int64_t, const header &,
+                          const std::vector<gpu_batch_plane> &, uint64_t, int, int64_t,
+                          const int8_t *, int64_t, std::string & err) {
+    err = "the Metal driver is synchronous (gpu_async is false)";
+    return false;
+}
+
+bool gpu_mine_batch_end(gpu_ctx *, gpu_batch_out &, std::string & err) {
+    err = "the Metal driver is synchronous (gpu_async is false)";
+    return false;
+}
+
+bool gpu_mine_batch(gpu_ctx * ctx, gpu_weight * gw, int64_t m, int64_t k, int64_t n, const header & h,
+                    const std::vector<gpu_batch_plane> & planes, uint64_t target, int flags, int64_t n_out,
+                    const int8_t * lift_limbs, int64_t lift_rows, gpu_batch_out & out, std::string & err) {
+    @autoreleasepool {
+        const double t0 = now_ms();
+        const int np = (int) planes.size();
+        if (!ctx || !gw || np <= 0 || m <= 0 || m % SUB || k % R || n % R || gw->n != n || gw->k != k) {
+            err = "bad Metal batch shape";
+            return false;
+        }
+        const int64_t mt = row_tiles(m), nt = n / R, kt = k / R;
+        const int64_t n_out_buf = std::max<int64_t>(n_out, 1);
+        const MTLResourceOptions sh = MTLResourceStorageModeShared;
+        id<MTLDevice> dev = ctx->dev;
+
+        uint64_t mid[25];
+        h.ticket_midstate(mid);
+        id<MTLBuffer> b_mid = [dev newBufferWithBytes:mid length:sizeof(mid) options:sh];
+        std::vector<id<MTLBuffer>> b_c((size_t) np), b_best((size_t) np), b_dw((size_t) np), b_dbest((size_t) np);
+
+        id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:ctx->pso];
+        for (int pi = 0; pi < np; ++pi) {
+            const auto & bp = planes[(size_t) pi];
+            id<MTLBuffer> b_a1 = [dev newBufferWithBytes:bp.a1 length:(size_t) (m * k) options:sh];
+            id<MTLBuffer> b_pl = [dev newBufferWithBytes:bp.pl length:(size_t) (m * k) options:sh];
+            id<MTLBuffer> b_fr = [dev newBufferWithBytes:bp.fr length:(size_t) (R * n) options:sh];
+            b_c[(size_t) pi] = [dev newBufferWithLength:(size_t) (n_out_buf * n) options:sh];
+            b_best[(size_t) pi] = [dev newBufferWithLength:(size_t) (mt * nt) * sizeof(gpu_best) options:sh];
+            gpu_args args = {};
+            args.M = (int32_t) m; args.K = (int32_t) k; args.N = (int32_t) n; args.n_out = (int32_t) n_out;
+            args.p = PRIMES[bp.t]; args.t = bp.t;
+            args.flags = flags | (gw->has_q ? 4 : 0);
+            args.target = target;
+            [enc setBytes:&args length:sizeof(args) atIndex:0];
+            [enc setBuffer:b_a1 offset:0 atIndex:1];
+            [enc setBuffer:b_pl offset:0 atIndex:2];
+            [enc setBuffer:gw->blocks offset:0 atIndex:3];
+            [enc setBuffer:gw->q offset:0 atIndex:4];
+            [enc setBuffer:b_fr offset:0 atIndex:5];
+            [enc setBuffer:b_mid offset:0 atIndex:6];
+            [enc setBuffer:b_c[(size_t) pi] offset:0 atIndex:7];
+            [enc setBuffer:b_best[(size_t) pi] offset:0 atIndex:8];
+            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger) nt, (NSUInteger) mt, 1) threadsPerThreadgroup:MTLSizeMake((NSUInteger) ctx->nt, 1, 1)];
+            if (bp.d_rows) {
+                id<MTLBuffer> b_d = [dev newBufferWithBytes:bp.d_rows length:(size_t) (m * k) options:sh];
+                b_dw[(size_t) pi] = [dev newBufferWithLength:(size_t) (n_out_buf * n) options:sh];
+                b_dbest[(size_t) pi] = [dev newBufferWithLength:(size_t) (mt * nt) * sizeof(gpu_best) options:sh];
+                args.flags = gw->has_q ? 4 : 0;
+                args.target = 0;
+                [enc setBytes:&args length:sizeof(args) atIndex:0];
+                [enc setBuffer:b_d offset:0 atIndex:1];
+                [enc setBuffer:b_pl offset:0 atIndex:2];
+                [enc setBuffer:b_dw[(size_t) pi] offset:0 atIndex:7];
+                [enc setBuffer:b_dbest[(size_t) pi] offset:0 atIndex:8];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger) nt, (NSUInteger) mt, 1) threadsPerThreadgroup:MTLSizeMake((NSUInteger) ctx->nt, 1, 1)];
+            }
+        }
+        id<MTLBuffer> b_lout = nil;
+        const bool do_lift = lift_limbs != nullptr && lift_rows > 0 && ctx->pso_lift != nil;
+        if (do_lift) {
+            id<MTLBuffer> b_lin = [dev newBufferWithBytes:lift_limbs length:(size_t) (lift_rows * k) options:sh];
+            b_lout = [dev newBufferWithLength:(size_t) (lift_rows * n) * sizeof(int32_t) options:sh];
+            gpu_lift_args la = {(uint32_t) lift_rows, (uint32_t) k, (uint32_t) n, (uint32_t) kt, gw->has_q ? 1u : 0u, 0, 0, 0};
+            [enc setComputePipelineState:ctx->pso_lift];
+            [enc setBytes:&la length:sizeof(la) atIndex:0];
+            [enc setBuffer:b_lin offset:0 atIndex:1];
+            [enc setBuffer:gw->blocks offset:0 atIndex:2];
+            [enc setBuffer:gw->q offset:0 atIndex:3];
+            [enc setBuffer:b_lout offset:0 atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger) ((n + R - 1) / R), (NSUInteger) ((lift_rows + 15) / 16), 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            err = std::string("Metal batch failed: ") + (cb.error ? [[cb.error description] UTF8String] : "?");
+            return false;
+        }
+        out.gpu_ms = (cb.GPUEndTime - cb.GPUStartTime) * 1e3;
+        out.c_primes.resize((size_t) np);
+        out.dw.resize((size_t) np);
+        out.stats.assign((size_t) np, mine_stats());
+        out.per_tile.assign((size_t) np, std::vector<mine_stats>((size_t) (mt * nt)));
+        for (int pi = 0; pi < np; ++pi) {
+            out.c_primes[(size_t) pi].assign((const uint8_t *) b_c[(size_t) pi].contents, (const uint8_t *) b_c[(size_t) pi].contents + n_out_buf * n);
+            if (planes[(size_t) pi].d_rows) {
+                out.dw[(size_t) pi].assign((const uint8_t *) b_dw[(size_t) pi].contents, (const uint8_t *) b_dw[(size_t) pi].contents + n_out_buf * n);
+            } else {
+                out.dw[(size_t) pi].clear();
+            }
+            const gpu_best * gb = (const gpu_best *) b_best[(size_t) pi].contents;
+            for (int64_t q = 0; q < mt * nt; ++q) {
+                mine_stats s;
+                s.subtiles = gb[q].subtiles; s.winners = gb[q].winners; s.best = gb[q].best;
+                s.bi = (uint16_t) (q / nt); s.bj = (uint16_t) (q % nt);
+                s.bl = (uint16_t) gb[q].l; s.su = (uint8_t) (gb[q].s / 8); s.sv = (uint8_t) (gb[q].s % 8);
+                out.stats[(size_t) pi].merge(s);
+                out.per_tile[(size_t) pi][(size_t) q] = s;
+            }
+        }
+        if (do_lift) {
+            out.lift_acc.resize((size_t) (lift_rows * n));
+            memcpy(out.lift_acc.data(), b_lout.contents, out.lift_acc.size() * sizeof(int32_t));
+        } else {
+            out.lift_acc.clear();
+        }
+        out.wall_ms = now_ms() - t0;
+        return true;
+    }
+}
+
+bool gpu_weight_probe_products(gpu_ctx * ctx, gpu_weight * gw, int nprobe, const uint64_t * vp, const uint64_t * vm,
+                               std::vector<uint64_t> & wv_p, std::vector<uint64_t> & wv_m,
+                               double * gpu_ms, std::string & err) {
+    @autoreleasepool {
+        if (!ctx || !gw || !ctx->pso_settle || nprobe < 1 || nprobe > 3 || !vp) {
+            err = "bad Metal settle probe args";
+            return false;
+        }
+        const int64_t k = gw->k, n = gw->n, kt = k / R;
+        const bool do_m61 = vm != nullptr;
+        const int64_t n_chunks = std::min<int64_t>(32, std::max<int64_t>(1, (n + 255) / 256));
+        const int64_t chunk_rows = (n + n_chunks - 1) / n_chunks;
+        const MTLResourceOptions sh = MTLResourceStorageModeShared;
+        id<MTLDevice> dev = ctx->dev;
+
+        id<MTLBuffer> b_vp = [dev newBufferWithLength:(size_t) n * 4 * sizeof(uint64_t) options:sh];
+        id<MTLBuffer> b_vm = [dev newBufferWithLength:(do_m61 ? (size_t) n * 4 * sizeof(uint64_t) : 32) options:sh];
+        uint64_t * pp = (uint64_t *) b_vp.contents;
+        for (int64_t r = 0; r < n; ++r) {
+            for (int s = 0; s < nprobe; ++s) pp[r * 4 + s] = vp[(size_t) r * (size_t) nprobe + (size_t) s];
+        }
+        if (do_m61) {
+            uint64_t * pm = (uint64_t *) b_vm.contents;
+            for (int64_t r = 0; r < n; ++r) {
+                for (int s = 0; s < nprobe; ++s) pm[r * 4 + s] = vm[(size_t) r * (size_t) nprobe + (size_t) s];
+            }
+        }
+        id<MTLBuffer> b_op = [dev newBufferWithLength:(size_t) n_chunks * (size_t) k * 4 * sizeof(uint64_t) options:sh];
+        id<MTLBuffer> b_om = [dev newBufferWithLength:(do_m61 ? (size_t) n_chunks * (size_t) k * 4 * sizeof(uint64_t) : 32) options:sh];
+
+        gpu_settle_args sa = {(uint32_t) k, (uint32_t) n, (uint32_t) kt, (uint32_t) nprobe,
+                              gw->has_q ? 1u : 0u, do_m61 ? 1u : 0u, (uint32_t) chunk_rows, (uint32_t) n_chunks};
+        id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:ctx->pso_settle];
+        [enc setBytes:&sa length:sizeof(sa) atIndex:0];
+        [enc setBuffer:gw->blocks offset:0 atIndex:1];
+        [enc setBuffer:gw->q offset:0 atIndex:2];
+        [enc setBuffer:b_vp offset:0 atIndex:3];
+        [enc setBuffer:b_vm offset:0 atIndex:4];
+        [enc setBuffer:b_op offset:0 atIndex:5];
+        [enc setBuffer:b_om offset:0 atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger) kt, (NSUInteger) n_chunks, 1) threadsPerThreadgroup:MTLSizeMake(R, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            err = std::string("Metal settle probe failed: ") + (cb.error ? [[cb.error description] UTF8String] : "?");
+            return false;
+        }
+        if (gpu_ms) *gpu_ms = (cb.GPUEndTime - cb.GPUStartTime) * 1e3;
+
+        constexpr uint64_t MP61 = (1ULL << 61) - (1ULL << 54) + 1ULL;
+        constexpr uint64_t MM61 = (1ULL << 61) - 1ULL;
+        const uint64_t * op = (const uint64_t *) b_op.contents;
+        const uint64_t * om = do_m61 ? (const uint64_t *) b_om.contents : nullptr;
+        wv_p.assign((size_t) k * (size_t) nprobe, 0);
+        wv_m.assign(do_m61 ? (size_t) k * (size_t) nprobe : 0, 0);
+        for (int64_t ch = 0; ch < n_chunks; ++ch) {
+            const uint64_t * cp = op + ch * k * 4;
+            for (int64_t e = 0; e < k; ++e) {
+                for (int s = 0; s < nprobe; ++s) {
+                    uint64_t sum = wv_p[(size_t) e * (size_t) nprobe + (size_t) s] + cp[e * 4 + s];
+                    wv_p[(size_t) e * (size_t) nprobe + (size_t) s] = sum >= MP61 ? sum - MP61 : sum;
+                }
+            }
+            if (do_m61) {
+                const uint64_t * cm = om + ch * k * 4;
+                for (int64_t e = 0; e < k; ++e) {
+                    for (int s = 0; s < nprobe; ++s) {
+                        uint64_t sum = wv_m[(size_t) e * (size_t) nprobe + (size_t) s] + cm[e * 4 + s];
+                        wv_m[(size_t) e * (size_t) nprobe + (size_t) s] = sum >= MM61 ? sum - MM61 : sum;
+                    }
+                }
+            }
+        }
         return true;
     }
 }

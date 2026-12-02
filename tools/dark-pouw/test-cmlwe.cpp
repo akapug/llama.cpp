@@ -313,6 +313,109 @@ static void round_trip_3pc(int64_t K) {
     check(!settles, "#tooth: a corrupted custodian partial is rejected (window check or Freivalds settlement)");
 }
 
+static void test_everyday_80() {
+    // Verify everyday_80 dimension table and strict refusal below table entries (e.g. d=1024 at 4 planes is only 71.9b).
+    const int want80[10] = {0, 512, 640, 960, 1216, 1472, 1792, 2048, 2368, 2624};
+    bool ok_tbl = true, ok_ref = true;
+    for (int np = 1; np <= 9; ++np) {
+        ok_tbl &= min_secure_d_lwe(np, security_level::everyday_80) == want80[np] &&
+                  cmlwe_d_lwe_refusal(want80[np], np, security_level::everyday_80).empty();
+        ok_ref &= !cmlwe_d_lwe_refusal(want80[np] - 16, np, security_level::everyday_80).empty();
+    }
+    check(ok_tbl, "everyday_80 min_secure_d_lwe table: 4pl->1216, 5pl->1472, 6pl->1792, 7pl->2048, 8pl->2368, 9pl->2624");
+    check(ok_ref, "#tooth: everyday_80 refuses d one step below table for all 1..9 planes");
+    check(!cmlwe_d_lwe_refusal(1024, 4, security_level::everyday_80).empty() &&
+          !cmlwe_d_lwe_refusal(1280, 5, security_level::everyday_80).empty() &&
+          !cmlwe_d_lwe_refusal(1536, 6, security_level::everyday_80).empty(),
+          "#tooth: everyday_80 refuses sub-80-bit (1024,4), (1280,5), (1536,6)");
+
+    // Plane selection under everyday_80: K=5120 L=1 -> 4pl (Q4), K=5120 L=16 -> 5pl (Q5),
+    // K=17408 L=1 -> 5pl (Q5, avoids deep-layer correlated-activation overflow), K=17408 L=127 -> 6pl (Q6).
+    const cipher_params c4_5k = choose_params_3pc(5120, 1, 127, 3, security_level::everyday_80);
+    const cipher_params c5_5k = choose_params_3pc(5120, 16, 127, 3, security_level::everyday_80);
+    const cipher_params c4_17k = choose_params_3pc(17408, 1, 127, 3, security_level::everyday_80);
+    const cipher_params c6 = choose_params_3pc(17408, 127, 127, 3, security_level::everyday_80);
+    printf("everyday_80: K=5120 L=1 -> %dpl (d=%d), L=16 -> %dpl (d=%d); K=17408 L=1 -> %dpl (d=%d), L=127 -> %dpl (d=%d)\n",
+           c4_5k.n_planes, min_secure_d_lwe(c4_5k.n_planes, security_level::everyday_80),
+           c5_5k.n_planes, min_secure_d_lwe(c5_5k.n_planes, security_level::everyday_80),
+           c4_17k.n_planes, min_secure_d_lwe(c4_17k.n_planes, security_level::everyday_80),
+           c6.n_planes, min_secure_d_lwe(c6.n_planes, security_level::everyday_80));
+    check(c4_5k.n_planes == 4 && c5_5k.n_planes == 5 && c4_17k.n_planes == 5 && c6.n_planes == 6,
+          "everyday_80 selects 4pl (K=5120 L=1), 5pl (K=5120 L=16 & K=17408 L=1), 6pl (K=17408 L=127)");
+
+    // End-to-end 3PC + 2-probe single-prime P61 settlement (4 planes L=1 and 5 planes L=16) and dual-prime (6 planes L=127).
+    for (int L : {1, 16, 127}) {
+        const int64_t K = 5120, T = 4, N = 256;
+        std::mt19937_64 rng(900 + L);
+        std::vector<float> wf((size_t) N * K);
+        for (auto & v : wf) v = (float) ((int) (rng() % 3) - 1) * (0.3f + (float) (rng() % 100) / 100.0f);
+        std::vector<uint8_t> blocks((size_t) N * (K / R) * PTQ1_BLOCK_BYTES);
+        ggml_quantize_chunk(GGML_TYPE_PTQ1_0, wf.data(), blocks.data(), 0, N, K, nullptr);
+        tern_weight w;
+        w.n = N; w.k = K; w.blocks = blocks.data();
+        if (L > 1) {
+            tern_weight_set_scales(w, L);
+        } else {
+            w.q.assign((size_t) N * (K / R), 1);
+            w.row_scale.assign((size_t) N, 1.0f);
+        }
+        const cipher_params cp = choose_params_3pc_weight(w, 127, 3, 65536, security_level::everyday_80);
+        const int d = min_secure_d_lwe(cp.n_planes, security_level::everyday_80);
+        cmlwe_key key;
+        digest seed{}; seed[0] = (uint8_t) (50 + L);
+        check(cmlwe_keygen(key, K, d, cp, seed, security_level::everyday_80), "everyday_80 cmlwe_keygen");
+        cmlwe_hints hints;
+        cmlwe_precompute_hints(key, w, hints, true);
+        std::vector<int32_t> x((size_t) T * K);
+        for (auto & v : x) v = (int32_t) (rng() % 255) - 127;
+        digest sa{}, se[3] = {}, sm{};
+        sa[0] = (uint8_t) L; se[0][1] = 1; se[1][1] = 2; se[2][1] = 3; sm[2] = 4;
+        cmlwe_ct ct;
+        check(cmlwe_encrypt(key, x.data(), T, sa, se, sm, ct, false), "everyday_80 cmlwe_encrypt (populate_g=false)");
+        job jb;
+        jb.m = SUB; jb.k = K; jb.n = N; jb.n_planes = cp.n_planes; jb.w = &w;
+        jb.a.assign(cp.n_planes, std::vector<uint8_t>((size_t) SUB * K, 0));
+        for (int t = 0; t < cp.n_planes; ++t) std::copy(ct.b[t].begin(), ct.b[t].end(), jb.a[t].begin());
+        jb.commit();
+        header h; h.root = jb.tree.root();
+        std::vector<plane_prep> pps;
+        prepare_all_planes(jb, h, pps);
+        std::vector<std::vector<uint8_t>> c_primes(cp.n_planes), y(cp.n_planes);
+        for (int t = 0; t < cp.n_planes; ++t) {
+            mine_stats st;
+            mine_plane_cpu(jb, h, t, pps[t], UINT64_MAX >> 8, transcript::product_tile, false, T, c_primes[t], st);
+        }
+        denoise_planes_rows(jb, pps, c_primes, T, y);
+        std::vector<int32_t> z_wrap;
+        const weight_meta wm = compute_weight_meta(w);
+        lift_ciphertext_quotient(ct, cp.n_planes, w, y, z_wrap, wm.col_l1_max);
+        settled_ct sct;
+        check(settle_ciphertext_gemm(ct, cp.n_planes, w, y, z_wrap.data(), h.root, sct, &wm, security_level::everyday_80) && sct.valid,
+              "everyday_80 2-probe settlement accepts honest miner output");
+        auto y_bad = y;
+        y_bad[0][0] = (uint8_t) ((y_bad[0][0] + 1) % PRIMES[0]);
+        settled_ct sbad;
+        check(!settle_ciphertext_gemm(ct, cp.n_planes, w, y_bad, z_wrap.data(), h.root, sbad, &wm, security_level::everyday_80),
+              "#tooth: everyday_80 2-probe settlement rejects +1 tampered miner output");
+        cmlwe_shares sh;
+        std::vector<int64_t> z;
+        cmlwe_dec_timing tm;
+        digest dmask{}; dmask[0] = 0x55;
+        check(cmlwe_decrypt_3pc_settled(key, ct, w, sct, dmask, sh, z, tm, &hints), "everyday_80 3pc settled decrypt");
+        std::vector<int8_t> wi;
+        tern_weight_decode_all(w, wi);
+        int64_t bad = 0;
+        for (int64_t t = 0; t < T; ++t) for (int64_t c = 0; c < N; ++c) {
+            int64_t s = 0;
+            for (int64_t q = 0; q < K; ++q) s += (int64_t) x[t * K + q] * wi[c * K + q];
+            bad += s != z[t * N + c];
+        }
+        printf("  everyday_80 L=%3d (%d planes, d=%d): %lld mismatches of %lld (custodian %.2f ms, round %.2f ms)\n",
+               L, cp.n_planes, d, (long long) bad, (long long) (T * N), tm.custodian_ms, tm.combine_ms);
+        check(bad == 0, "everyday_80 exact round-trip Z == X W_int");
+    }
+}
+
 int main() {
     d_lwe_table();
     round_trip(512, 6);   // d_lwe = 2560
@@ -321,6 +424,7 @@ int main() {
     round_trip_3pc(512);
     round_trip_3pc(5120);
     round_trip_3pc(17408);
+    test_everyday_80();
     printf("%s (%d failures)\n", failures ? "FAIL" : "PASS", failures);
     return failures ? 1 : 0;
 }
